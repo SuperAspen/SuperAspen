@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# 运行时数据与密钥
+backend/.env
+.env
+backend/data/*
+!backend/data/.gitkeep
+*.db
+*.sqlite3
+
+# Node
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+npm-debug.log*
+
+# 杂项
+.DS_Store
+Thumbs.db
+*.log

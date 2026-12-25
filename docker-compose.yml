@@ -1,0 +1,20 @@
+services:
+  backend:
+    build: ./backend
+    environment:
+      SUPERASPEN_JWT_SECRET: ${SUPERASPEN_JWT_SECRET:-dev-superaspen-change-me}
+      SUPERASPEN_DEMO_EMAIL: ${SUPERASPEN_DEMO_EMAIL:-demo@superaspen.app}
+      SUPERASPEN_DEMO_PASSWORD: ${SUPERASPEN_DEMO_PASSWORD:-SuperAspen2026!}
+      SUPERASPEN_CORS_ORIGINS: http://localhost:8080
+    volumes:
+      - aspen_data:/app/data
+    expose:
+      - "8000"
+  web:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+volumes:
+  aspen_data:
