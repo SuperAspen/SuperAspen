@@ -348,7 +348,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   roomRef.current = room;
 
   const maxSec = Math.max(5, Number(caps?.max_capture_seconds) > 0 ? Number(caps?.max_capture_seconds) : 120);
-  const mic = useMicrophone({ send: room.send, maxSeconds: maxSec, connected: room.status === 'open' });
+  const mic = useMicrophone({ send: room.send, maxSeconds: maxSec, connected: room.status === 'open', mode: accessRole === 'member' ? 'utterance' : 'dictation' });
 
   const playback = useSpeechPlayback({
     meetingId: id,
@@ -553,7 +553,10 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
     if (type === 'transcript.final') {
       if (handled || msg.text) {
         if (msg.empty) toast('没有听清，可以再说一次或改用文字');
-        else { toast('已记录你的语音发言'); scheduleRefresh(); }
+        else if (isOwner) {
+          setText((prev) => prev.trim() ? prev.replace(/\s+$/, '') + ' ' + msg.text : msg.text);
+          toast('语音已转成文字，请检查后点击发言');
+        } else { toast('已记录你的语音发言'); scheduleRefresh(); }
       }
       return;
     }
@@ -697,12 +700,12 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   const rightVoiceStatus = useMemo(() => {
     if (mic.error) return '';
     if (mic.state === 'requesting') return '正在请求麦克风权限…';
-    if (mic.state === 'starting') return '正在连接语音识别…';
-    if (mic.state === 'recording') return `正在录音 ${(mic.elapsedMs / 1000).toFixed(1)} 秒，说完后点击“说完了”`;
-    if (mic.state === 'processing') return '正在识别你的语音，请稍候…';
+    if (mic.state === 'starting') return '正在开启麦克风并连接识别服务…';
+    if (mic.state === 'recording') return `正在聆听 · 已录 ${(mic.elapsedMs / 1000).toFixed(1)} 秒，说完后点击“结束开麦”`;
+    if (mic.state === 'processing') return '已停止录音，正在把语音转成文字（首次加载本地模型可能需要几十秒）…';
     if (micUnavailable) return micUnavailableText;
     if (room.status !== 'open') return room.status === 'reconnecting' ? '实时连接中断，重连后可继续语音发言' : '正在连接实时会场…';
-    return isOwner ? '可点击麦克风说，也可用文字发言；语音识别结果由服务端记录并进入会议' : '点击麦克风开始语音发言；识别结果会由服务端记录为你的发言';
+    return isOwner ? '点击“开麦说话”后直接讲话，再点一次结束；识别结果会填入下方输入框，检查后点击发言' : '点击“开麦说话”后直接讲话，再点一次结束并识别；识别结果会由服务端记录为你的发言';
   }, [mic.error, mic.state, mic.elapsedMs, micUnavailable, micUnavailableText, room.status, isOwner]);
 
   if (loading) return <Loading />;
@@ -828,14 +831,14 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
           {tips.length === 0 ? <div className="small" style={{ marginTop: 5 }}>先开口说出你的第一个问题或判断，之后这里会给出贴合语境的提示。</div> : <ul className="small" style={{ margin: '6px 0 0 18px', lineHeight: 1.8 }}>{tips.map((t, i) => <li key={i}>{t}</li>)}</ul>}
         </div>}
         <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
-          <button className={'btn ' + ((mic.state === 'recording' || mic.state === 'starting') ? 'danger' : 'ghost')} title="麦克风语音发言" aria-label={mic.state === 'recording' ? '说完了' : '语音发言'} disabled={!micCanToggle} onClick={toggleMic}>
-            {(mic.state === 'recording' || mic.state === 'starting') ? <><Square size={13} fill="currentColor" /> 说完了</> : (mic.state === 'requesting' ? '请求权限中…' : mic.state === 'processing' ? <><span className="spin" style={{ display: 'inline-block', width: 12, height: 12 }} /> 识别中…</> : <><Mic size={16} /> 语音发言</>)}
+          <button className={'btn ' + ((mic.state === 'recording' || mic.state === 'starting') ? 'danger' : 'accent')} style={{ padding: '10px 18px', fontSize: 14, fontWeight: 700, borderRadius: 12 }} title="麦克风语音输入：点击开麦，再点一次结束并识别" aria-label={mic.state === 'recording' ? '结束开麦' : mic.state === 'starting' ? '取消开麦' : '开麦说话'} disabled={!micCanToggle} onClick={toggleMic}>
+            {(mic.state === 'recording' || mic.state === 'starting') ? <><Square size={13} fill="currentColor" /> {mic.state === 'recording' ? `结束开麦 · ${(mic.elapsedMs / 1000).toFixed(1)}s` : '正在开麦，点击取消'}</> : (mic.state === 'requesting' ? '请求麦克风权限…' : mic.state === 'processing' ? <><span className="spin" style={{ display: 'inline-block', width: 12, height: 12 }} /> 正在识别，请稍候…</> : <><Mic size={17} /> 开麦说话</>)}
           </button>
           {micAvailable && mic.devices.length > 0 && <select className="input" style={{ width: 'auto', maxWidth: 180, padding: '6px 8px', fontSize: 12 }} aria-label="麦克风设备" value={mic.deviceId} disabled={mic.state !== 'idle'} onChange={(e) => mic.setDeviceId(e.target.value)}>
             <option value="">默认麦克风</option>
             {mic.devices.map((d: any, i: number) => <option key={d.deviceId || i} value={d.deviceId}>{d.label || `麦克风 ${i + 1}`}</option>)}
           </select>}
-          <div className="small muted grow" style={{ minWidth: 180 }}>{mic.state === 'recording' && <><span style={{ color: '#b23a2f' }}>●</span> </>}{rightVoiceStatus}</div>
+          <div className="small grow" style={{ minWidth: 180, fontWeight: mic.state === 'recording' ? 600 : 400, color: mic.error ? undefined : (mic.state === 'recording' ? '#ffd9cf' : '#c3d4c9') }}>{mic.state === 'recording' && <><span style={{ color: '#ff8a70', animation: 'pulse 1.4s infinite', display: 'inline-block', borderRadius: '50%' }}>●</span> </>}{rightVoiceStatus}</div>
         </div>
         {mic.error && <div className="small" style={{ color: '#b23a2f', marginTop: 6 }}><AlertCircle size={13} style={{ verticalAlign: -2 }} /> {mic.error}</div>}
         {isOwner ? <>
@@ -843,7 +846,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
             <textarea className="input" rows={2} style={{ flex: 1, resize: 'vertical', minHeight: 50 }} placeholder={thinking ? '对方正在回应…' : '写下你要说的话…  Enter 发送，Shift+Enter 换行'} value={text} disabled={thinking || sending} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void ask(); } }} />
             <button className="btn accent" disabled={!text.trim() || sending || thinking} onClick={() => void ask()}><Send size={15} /> {sending ? '发送中…' : '发言'}</button>
           </div>
-          <div className="row between tiny muted" style={{ marginTop: 5 }}><span>语音识别结果由服务端确认后进入时间线；没有识别到文字时不会填入输入框。</span><span>{text.length} 字</span></div>
+          <div className="row between tiny muted" style={{ marginTop: 5 }}><span>语音识别结果会填入输入框；请检查文字，确认后点击“发言”才会记录并请对方回应。</span><span>{text.length} 字</span></div>
         </> : <div className="small muted" style={{ marginTop: 8, lineHeight: 1.8 }}>你以成员身份参会：请使用麦克风语音发言，识别成功后会出现在上方时间线并让其他参会者看到；主持人负责文字推进和会议流程。</div>}
       </div>}
     </div>

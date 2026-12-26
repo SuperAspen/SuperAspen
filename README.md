@@ -17,6 +17,9 @@ cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+# 语音输入（默认 ASR_PROVIDER=whisper）需要本机 Whisper；首次准备一次 base.pt 权重：
+pip install -r requirements-whisper.txt
+python -c "import whisper; whisper.load_model('base')"
 Copy-Item ..\.env.example .\.env
 python -m uvicorn app.main:app --reload --port 8000
 
@@ -93,13 +96,16 @@ SuperAspen/
 - `LLM_PROVIDER`：默认 `local`；显式 `SUPERASPEN_PROVIDER=dashscope` + `DASHSCOPE_API_KEY` 可走 DashScope 兼容接口（代码存在但未在本次交付中实测）
 - `SUPERASPEN_DEMO_EMAIL` / `SUPERASPEN_DEMO_PASSWORD`：演示账号
 - `VOICE_ENABLED`：语音会议扩展开关，默认 `true`（关闭后语音接口返回不可用）
-- `ASR_PROVIDER` / `TTS_PROVIDER` / `VOICE_CLONE_PROVIDER`：默认 `local`（不调用外部服务，真实语音链路不可用）；配置 `DASHSCOPE_API_KEY` 并设为 `dashscope` 可启用云端适配器。真实 DashScope 语音未在本次验证中实测；`fake` 提供方仅用于测试环境（`SUPERASPEN_TESTING=1`）
-- `ASR_MODEL` / `TTS_MODEL` / `DASHSCOPE_REGION`：语音模型与地域，默认 `qwen3-asr-flash-realtime` / `cosyvoice-v3-flash` / `beijing`
+- `ASR_PROVIDER` / `TTS_PROVIDER` / `VOICE_CLONE_PROVIDER`：`ASR_PROVIDER` 默认 `whisper`（本机离线转写，开麦说完后自动把中文语音变成会议发言）；`local` 表示显式关闭识别；配置 `DASHSCOPE_API_KEY` 并设为 `dashscope` 可启用云端实时识别。`TTS_PROVIDER` / `VOICE_CLONE_PROVIDER` 默认 `local`（不调用外部服务）；`fake` 提供方仅用于测试环境（`SUPERASPEN_TESTING=1`）
+- `ASR_MODEL` / `TTS_MODEL` / `DASHSCOPE_REGION`：语音模型与地域，默认 `base`（Whisper，可改为 `small` 等，越大越准但越慢）/ `cosyvoice-v3-flash` / `beijing`
+- `WHISPER_DOWNLOAD_ROOT`：离线 Whisper 模型权重目录，默认 `~/.cache/whisper`，目录内需有 `base.pt`（或与 `ASR_MODEL` 同名的 `.pt`）；安装可选依赖：`pip install -r backend/requirements-whisper.txt`
 - `DASHSCOPE_ASR_WS_URL`：实时转写 WebSocket 地址，默认阿里云 DashScope 实时端点
 - `FFMPEG_BIN`：FFmpeg 可执行文件，用于音频格式探测与转码；未安装时依赖转码的云端链路不可用
 - `VOICE_MAX_CAPTURE_SECONDS` / `VOICE_MAX_CAPTURE_BYTES`：单次麦克风采集上限，默认 120 秒 / 10 MiB
 - `VOICE_SAMPLE_TTL_DAYS` / `VOICE_RETENTION_DAYS`：未使用声纹样本保留 7 天，语音资产保留 30 天
 - `VOICE_TICKET_SECONDS` / `VOICE_SINGLE_WORKER`：WebSocket 票据有效期 60 秒；默认单 worker 内存房间（多 worker 需外置共享总线）
+
+语音开麦使用步骤：进入会议 → 确认底部出现「开麦说话」→ 点击并允许浏览器麦克风权限 → 说完后点击「结束开麦」→ 等待“正在识别”完成，发言会进入会议时间线。首次识别需要加载本地模型，可能等待二三十秒；没有安装 Whisper 依赖或模型权重时接口会明确返回不可用，不会静默失败。
 
 ## 测试与构建
 

@@ -768,7 +768,7 @@ async def realtime_ws(websocket: WebSocket, mid: str, ticket: str = "", resume_a
         d = SessionLocal()
         return d, d.get(Meeting, mid), d.get(User, user.id)
 
-    async def finish_capture(cap_id: str, data: bytes, duration_ms: int, code: str = "", final_text: str | None = None):
+    async def finish_capture(cap_id: str, data: bytes, duration_ms: int, code: str = "", final_text: str | None = None, mode: str = "utterance"):
         nonlocal active
         d, mm, uu = get_meeting_user()
         usage_logged = False
@@ -827,6 +827,13 @@ async def realtime_ws(websocket: WebSocket, mid: str, ticket: str = "", resume_a
             if not text:
                 cap.state = "empty"; d.commit()
                 hub.push(mid, client, {"type": "transcript.final", "capture_id": cap_id, "segment_index": 0, "text": "", "empty": True})
+                return
+            if mode == "dictation":
+                # The meeting owner uses the microphone as a dictation input: the confirmed text is
+                # returned only to this capture's sender for review in the composer. It is NOT a
+                # meeting utterance/turn until the owner explicitly sends it.
+                cap.state = "completed"; d.commit()
+                hub.push(mid, client, {"type": "transcript.final", "capture_id": cap_id, "segment_index": 0, "text": text, "dictation": True})
                 return
             seg_index = d.query(func.count(MicSegment.id)).filter(MicSegment.meeting_id == mid, MicSegment.capture_id == cap_id).scalar() or 0
             existing = d.query(MicSegment).filter(MicSegment.meeting_id == mid, MicSegment.capture_id == cap_id, MicSegment.segment_index == seg_index).first()
@@ -925,7 +932,8 @@ async def realtime_ws(websocket: WebSocket, mid: str, ticket: str = "", resume_a
                 cap = SpeechCapture(meeting_id=mid, user_id=user.id, client_capture_id=str(obj.get("client_capture_id") or "")[:100] or None,
                                     state="recording", expires_at=now() + timedelta(seconds=settings.voice_max_capture_seconds + 5))
                 db.add(cap); db.commit(); db.refresh(cap)
-                buffers[cap.id] = bytearray(); active = {"id": cap.id, "started": asyncio.get_running_loop().time()}
+                capture_mode = "dictation" if mm.owner_id == user.id and obj.get("mode") == "dictation" else "utterance"
+                buffers[cap.id] = bytearray(); active = {"id": cap.id, "started": asyncio.get_running_loop().time(), "mode": capture_mode}
                 hub.push(mid, client, {"type": "capture.started", "capture_id": cap.id, "sample_rate": 16000, "channels": 1, "encoding": "pcm_s16le", "frame_ms": [100, 200]})
                 continue
             if typ in ("capture.cancel", "capture.stop"):
@@ -956,11 +964,12 @@ async def realtime_ws(websocket: WebSocket, mid: str, ticket: str = "", resume_a
                         c.state, c.error_code = "failed", "empty_audio"; db.commit()
                     hub.push(mid, client, {"type": "transcript.error", "capture_id": cap_id, "code": "empty_audio"}); continue
                 active["stopping"] = True
+                capture_mode = active.get("mode", "utterance")
                 active = None
                 duration_ms = int(len(buf) / 32)
                 # Emit an ephemeral in-place partial before the final; never persisted.
                 hub.push(mid, client, {"type": "transcript.partial", "capture_id": cap_id, "segment_index": 0, "revision": 1, "text": "…", "speaker_id": user.id, "speaker_name": user.name})
-                await finish_capture(cap_id, bytes(buf), duration_ms)
+                await finish_capture(cap_id, bytes(buf), duration_ms, mode=capture_mode)
                 continue
 
     sender_task = asyncio.create_task(sender())

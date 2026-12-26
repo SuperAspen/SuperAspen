@@ -203,8 +203,22 @@ def test_members_ticket_replay_and_mic_capture(client, auth):
         fin = _until(ws, {"transcript.final", "transcript.error"})
         assert fin["type"] == "transcript.final", fin
         assert fin["text"] and fin["turn_id"]
+        # The owner can instead dictate into the composer: the transcript is returned to
+        # that sender for review and is not committed as a meeting turn until they submit.
+        turns_before_dictation = len(client.get(f"/api/meetings/{mid}", headers=auth).json()["turns"])
+        ws.send_json({"type": "capture.start", "sample_rate": 16000, "channels": 1, "encoding": "pcm_s16le",
+                      "mode": "dictation", "client_capture_id": "cap-dictation"})
+        dictation_started = _until(ws, {"capture.started", "error"})
+        assert dictation_started["type"] == "capture.started", dictation_started
+        ws.send_bytes(b"\x00\x00" * 2400)
+        ws.send_json({"type": "capture.stop", "capture_id": dictation_started["capture_id"]})
+        dictation_fin = _until(ws, {"transcript.final", "transcript.error"})
+        assert dictation_fin["type"] == "transcript.final", dictation_fin
+        assert dictation_fin["dictation"] is True and dictation_fin["text"]
+        assert "turn_id" not in dictation_fin
     meeting = client.get(f"/api/meetings/{mid}", headers=auth).json()
     assert any(t["id"] == fin["turn_id"] and t["kind"] == "member" for t in meeting["turns"])
+    assert len(meeting["turns"]) == turns_before_dictation
     # Removed / non-owner cannot invite or remove other people.
     forbidden = client.post(f"/api/meetings/{mid}/invite", headers=member_auth, json={"email": "someone@example.com"})
     assert forbidden.status_code in (403, 404, 422)

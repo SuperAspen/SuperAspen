@@ -8,19 +8,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
 import math
 import os
 import struct
+import threading
 import wave
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from ..config import settings
+
+
+# openai-whisper loads its checkpoint lazily.  All inferences share one worker
+# thread because a Whisper instance is not safe to call concurrently.
+_whisper_model: Any = None
+_whisper_model_lock = threading.Lock()
+_whisper_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="superaspen-whisper")
 
 
 class ProviderError(Exception):
@@ -54,7 +64,62 @@ def fake_enabled(provider: str) -> bool:
 
 def asr_enabled() -> bool:
     p = settings.asr_provider
-    return fake_enabled(p) or (p == "dashscope" and bool(settings.dashscope_api_key))
+    if fake_enabled(p) or (p == "dashscope" and bool(settings.dashscope_api_key)):
+        return True
+    return p == "whisper" and _whisper_ready()
+
+
+def _whisper_path() -> Path:
+    model = os.path.expanduser(settings.asr_model)
+    direct = Path(model)
+    if direct.is_file():
+        return direct
+    return Path(os.path.expanduser(settings.whisper_download_root)) / f"{model}.pt"
+
+
+def _whisper_ready() -> bool:
+    """Report usable local ASR without loading weights or touching the network."""
+    try:
+        import numpy  # noqa: F401
+        import whisper  # noqa: F401
+    except Exception:
+        return False
+    return _whisper_path().is_file()
+
+
+def _load_whisper() -> Any:
+    global _whisper_model
+    if _whisper_model is None:
+        with _whisper_model_lock:
+            if _whisper_model is None:
+                import whisper
+
+                path = _whisper_path()
+                _whisper_model = whisper.load_model(
+                    str(path) if path.is_file() else settings.asr_model,
+                    device="cpu",
+                    download_root=os.path.expanduser(settings.whisper_download_root),
+                )
+    return _whisper_model
+
+
+def _transcribe_sync(audio: bytes, sample_rate: int) -> str:
+    import numpy as np
+
+    model = _load_whisper()
+    pcm = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0
+    if sample_rate != 16000 and len(pcm):
+        target = max(1, int(round(len(pcm) * 16000 / sample_rate)))
+        pcm = np.interp(np.linspace(0, 1, target, endpoint=False), np.linspace(0, 1, len(pcm), endpoint=False), pcm).astype(np.float32)
+    result = model.transcribe(
+        pcm,
+        language="zh",
+        fp16=False,
+        temperature=0.0,
+        condition_on_previous_text=False,
+        initial_prompt="以下是一次中文会议中的普通话发言，请准确转写。",
+    )
+    return str(result.get("text", "")).strip()
 
 
 def tts_enabled() -> bool:
@@ -87,6 +152,20 @@ async def transcribe(audio: bytes, sample_rate: int = 16000) -> Transcript:
         # A controller may install a deterministic result for an E2E/integration run.
         text = getattr(settings, "_fake_asr_text", "") or "我们继续讨论下一步安排。"
         return Transcript(text, max(1, int(len(audio) / (sample_rate * 2) * 1000)), "fake", settings.asr_model, "fake-asr")
+    if p == "whisper":
+        if not _whisper_ready():
+            raise ProviderError("provider_unavailable", "Whisper model or package is not installed")
+        try:
+            loop = asyncio.get_running_loop()
+            text = await asyncio.wait_for(
+                loop.run_in_executor(_whisper_executor, _transcribe_sync, bytes(audio), sample_rate),
+                settings.whisper_timeout,
+            )
+            return Transcript(text, max(1, int(len(audio) / (sample_rate * 2) * 1000)), "whisper", settings.asr_model, "")
+        except asyncio.TimeoutError as exc:
+            raise ProviderError("provider_timeout") from exc
+        except Exception as exc:
+            raise ProviderError("provider_unavailable", str(exc)[:200]) from exc
     if p != "dashscope" or not settings.dashscope_api_key:
         raise ProviderError("provider_unavailable")
     try:

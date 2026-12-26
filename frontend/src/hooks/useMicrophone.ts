@@ -9,6 +9,8 @@ interface Options {
   maxSeconds?: number;
   /** False while the realtime socket is not open: an in-flight capture is abandoned locally. */
   connected?: boolean;
+  /** Owner dictation returns text to the composer; member utterances are committed to the meeting room. */
+  mode?: 'dictation' | 'utterance';
 }
 
 const WORKLET = [
@@ -43,7 +45,7 @@ function uuid() {
  * server acknowledges capture.start with capture.started; frames captured meanwhile are
  * queued. The WebSocket protocol supplies the final transcript; this hook never fakes one.
  */
-export function useMicrophone({ send, maxSeconds = 120, connected }: Options) {
+export function useMicrophone({ send, maxSeconds = 120, connected, mode = 'utterance' }: Options) {
   const [state, setState] = useState<MicState>('idle');
   const [interimText, setInterimText] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -58,6 +60,7 @@ export function useMicrophone({ send, maxSeconds = 120, connected }: Options) {
   const stopRequestedRef = useRef(false);
   const sendRef = useRef(send); sendRef.current = send;
   const maxRef = useRef(maxSeconds); maxRef.current = maxSeconds;
+  const modeRef = useRef(mode); modeRef.current = mode;
   const ctxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const nodeRef = useRef<AudioWorkletNode | null>(null);
@@ -194,7 +197,7 @@ export function useMicrophone({ send, maxSeconds = 120, connected }: Options) {
       };
       const cid = uuid();
       clientIdRef.current = cid;
-      const sent = sendRef.current({ type: 'capture.start', client_capture_id: cid, sample_rate: 16000, channels: 1, encoding: 'pcm_s16le' });
+      const sent = sendRef.current({ type: 'capture.start', client_capture_id: cid, sample_rate: 16000, channels: 1, encoding: 'pcm_s16le', mode: modeRef.current });
       if (!sent) { finishError('实时连接尚未就绪，请稍后重试或使用文字'); return; }
       setMic('starting');
     } catch (e) {

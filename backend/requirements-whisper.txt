@@ -1,0 +1,2 @@
+# 可选：本机离线语音识别（ASR_PROVIDER=whisper）。体积较大（含 PyTorch CPU），未默认安装。
+openai-whisper>=20250625
