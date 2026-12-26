@@ -83,15 +83,13 @@ function VoiceControls({ turn, asset, failed, synthBusy, playing, isOwner, onSyn
           ? <span className="tiny muted"><VolumeX size={13} style={{ verticalAlign: -2 }} /> 语音合成服务当前不可用，仅显示文字</span>
           : bound === null
             ? <span className="tiny muted">正在检查声纹绑定…</span>
-            : bound === false
-              ? <span className="tiny muted"><VolumeX size={13} style={{ verticalAlign: -2 }} /> 该角色未绑定可用声纹，仅显示文字{!failed ? '' : `（${failed}）`}</span>
-              : synthBusy
+            : synthBusy
           ? <span className="tiny muted"><span className="spin" style={{ display: 'inline-block', width: 11, height: 11, verticalAlign: -1, marginRight: 5 }} />正在生成角色语音…</span>
-          : <button className="btn sm ghost" title="生成角色语音并播放" onClick={onSynthesize}><RefreshCw size={13} /> {failed ? '重新生成语音' : '生成角色语音'}</button>}
-        {bound !== false && failed && !synthBusy && <span className="tiny" style={{ color: '#9a5b1c' }}>{failed}</span>}
+          : <button className="btn sm ghost" title={bound === false ? '用通用音色播报这段发言' : '生成角色语音并播放'} onClick={onSynthesize}><RefreshCw size={13} /> {failed ? '重新生成语音' : bound === false ? '生成播报语音' : '生成角色语音'}</button>}
+        {failed && !synthBusy && <span className="tiny" style={{ color: '#9a5b1c' }}>{failed}</span>}
       </>}
     </div>
-    {asset && failed && !synthBusy && isOwner && ttsUsable && bound !== false && <div className="row wrap" style={{ gap: 6, marginTop: 4 }}>
+    {asset && failed && !synthBusy && isOwner && ttsUsable && <div className="row wrap" style={{ gap: 6, marginTop: 4 }}>
       <span className="tiny" style={{ color: '#9a5b1c' }}>{failed}</span>
       <button className="btn sm ghost" title="重新生成角色语音" onClick={onSynthesize}><RefreshCw size={13} /> 重新生成语音</button>
     </div>}
@@ -213,6 +211,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   const [voiceFailed, setVoiceFailed] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState('');
   const [autoVoice, setAutoVoice] = useState(() => { try { return localStorage.getItem('sa_auto_voice') !== '0'; } catch { return true; } });
+  const [autoReply, setAutoReply] = useState(() => { try { return localStorage.getItem('sa_auto_reply') !== '0'; } catch { return true; } });
   const [members, setMembers] = useState<MeetingMembers | null>(null);
   const [membersLoading, setMembersLoading] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -232,6 +231,12 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   const roomRef = useRef<any>(null);
   const accessRef = useRef<'owner' | 'member'>('owner');
   const autoVoiceRef = useRef(true);
+  const autoReplyRef = useRef(true);
+  const autoReplyBusyRef = useRef(false);
+  const initialTurnsRef = useRef<Set<string> | null>(null);
+  const autoQueueRef = useRef<string[]>([]);
+  const queueRunningRef = useRef(false);
+  const drainAutoRef = useRef<() => void>(() => {});
   const bindingsMeetingRef = useRef<string | null>(null);
 
   const load = useCallback(async (silent = false): Promise<any> => {
@@ -239,6 +244,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
       if (!silent) setLoading(true);
       const r = await get('/meetings/' + id);
       setM(r);
+      if (initialTurnsRef.current === null) initialTurnsRef.current = new Set((r.turns || []).map((t: any) => t.id));
       setAccessRole(r.access_role === 'member' ? 'member' : 'owner');
       setLeft(r.remaining_sec ?? 0);
       if ((r.remaining_sec ?? 0) > 0) timerFiredRef.current = null;
@@ -313,7 +319,14 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   useEffect(() => {
     let alive = true;
     get('/voice/capabilities')
-      .then((r) => { if (alive) setCaps(r); })
+      .then((r) => {
+        if (!alive) return;
+        setCaps(r);
+        try {
+          if (localStorage.getItem('sa_auto_voice') === null && (r as any).broadcast_default === false) setAutoVoice(false);
+          if (localStorage.getItem('sa_auto_reply') === null && (r as any).auto_reply_default === false) setAutoReply(false);
+        } catch { /* storage may be unavailable */ }
+      })
       .catch(() => { /* fall back to letting the synthesis endpoint decide */ })
       .finally(() => { if (alive) setCapsChecked(true); });
     return () => { alive = false; };
@@ -356,8 +369,8 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
     onError: (message) => { toast(message, 'err'); },
   });
 
-  const synth = useCallback(async (turnId: string, autoplay = true, forcePlay = false) => {
-    if (accessRef.current === 'member' || !turnId) return;
+  const synth = useCallback(async (turnId: string, autoplay = true, forcePlay = false, wait = false) => {
+    if (!turnId) return;
     if (inflightRef.current.has(turnId)) return;
     inflightRef.current.add(turnId);
     setSynthTurn((prev) => prev === turnId ? prev : turnId);
@@ -367,7 +380,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
       const asset: SpeechAsset = await post(`/meetings/${id}/turns/${turnId}/voice`, {});
       if (!asset?.id) throw new Error('voice asset missing');
       registerAsset(turnId, asset);
-      if (autoplay && (forcePlay || autoVoiceRef.current)) await playback.play(turnId, asset);
+      if (autoplay && (forcePlay || autoVoiceRef.current)) await playback.play(turnId, asset, { wait });
     } catch (e: any) {
       const message = voiceFailureText(e?.code, e?.message, '角色语音合成失败，可重试或继续看文字');
       setVoiceFailed((prev) => ({ ...prev, [turnId]: message }));
@@ -377,6 +390,33 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
       setSynthTurn((prev) => prev === turnId ? null : prev);
     }
   }, [id, registerAsset, playback.play]);
+
+  const synthRef = useRef(synth);
+  synthRef.current = synth;
+
+  // Play newly arrived turns one after another (speaker -> AI reply), rather than
+  // interrupting the speaker's broadcast the moment the AI answer lands.
+  const enqueueAuto = useCallback((turnId: string) => {
+    if (!turnId || autoQueueRef.current.includes(turnId)) return;
+    autoQueueRef.current.push(turnId);
+    drainAutoRef.current();
+  }, []);
+  drainAutoRef.current = () => {
+    if (queueRunningRef.current) return;
+    queueRunningRef.current = true;
+    void (async () => {
+      try {
+        while (autoQueueRef.current.length) {
+          const id = autoQueueRef.current.shift()!;
+          if (!autoVoiceRef.current) continue;
+          await synthRef.current(id, true, false, true);
+        }
+      } finally {
+        queueRunningRef.current = false;
+        if (autoQueueRef.current.length && autoVoiceRef.current) drainAutoRef.current();
+      }
+    })();
+  };
 
   // Reflect persisted turns.meta.voice and voice.* events (works for full snapshots and replayed frames).
   useEffect(() => {
@@ -421,30 +461,35 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
   }, [m?.turns, m?.events]);
 
   useEffect(() => {
-    accessRef.current = accessRole; autoVoiceRef.current = autoVoice;
-  }, [accessRole, autoVoice]);
+    accessRef.current = accessRole; autoVoiceRef.current = autoVoice; autoReplyRef.current = autoReply;
+  }, [accessRole, autoVoice, autoReply]);
 
   const isOwner = accessRole !== 'member';
 
   const ttsUsable = !caps || (caps.enabled && caps.tts_available);
 
-  // Auto-read only the newest completed AI reply, in the owner's browser, when the user keeps auto-read on.
+  // Broadcast newly arrived utterances (the speaker and AI replies) one by one while enabled.
   useEffect(() => {
-    if (!m || m.status !== 'running' || !isOwner || !autoVoice || room.status !== 'open') return;
-    if (!capsChecked || !ttsUsable || boundRoles === null) return;
+    if (!m || m.status !== 'running' || room.status !== 'open') return;
+    if (!capsChecked || !ttsUsable || initialTurnsRef.current === null) return;
     const turns: any[] = m.turns || [];
     if (!turns.length) return;
-    const last = turns[turns.length - 1];
-    if (!last || last.actor === m.role_id || isMemberActor(last.actor) || last.kind === 'member') return;
-    if (!boundRoles.has(String(last.actor))) return;
-    if (!String(last.text || '').trim()) return;
-    if (assets[last.id] || inflightRef.current.has(last.id) || attemptedRef.current.has(last.id)) return;
+    // While broadcast is muted, consume new turns silently so re-enabling does not replay a backlog.
+    if (!autoVoice) {
+      for (const t of turns) if (t?.id && !initialTurnsRef.current.has(t.id)) attemptedRef.current.add(t.id);
+      return;
+    }
     const events: any[] = m.events || [];
-    const already = events.some((e) => (e.type === 'voice.failed' || e.type === 'voice.ready') && (e.turn_id === last.id || e.payload?.turn_id === last.id));
-    if (already) return;
-    attemptedRef.current.add(last.id);
-    void synth(last.id, true);
-  }, [m, isOwner, autoVoice, room.status, assets, synth, capsChecked, ttsUsable, boundRoles]);
+    for (const t of turns) {
+      if (!t?.id || initialTurnsRef.current.has(t.id) || t.actor === 'system') continue;
+      if (!String(t.text || '').trim()) continue;
+      if (assets[t.id] || inflightRef.current.has(t.id) || attemptedRef.current.has(t.id)) continue;
+      const already = events.some((e) => (e.type === 'voice.failed' || e.type === 'voice.ready') && (e.turn_id === t.id || e.payload?.turn_id === t.id));
+      if (already) continue;
+      attemptedRef.current.add(t.id);
+      enqueueAuto(t.id);
+    }
+  }, [m, autoVoice, room.status, assets, capsChecked, ttsUsable, enqueueAuto]);
 
   useEffect(() => {
     if (room.status === 'open') { void loadMembers(); }
@@ -556,7 +601,17 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
         else if (isOwner) {
           setText((prev) => prev.trim() ? prev.replace(/\s+$/, '') + ' ' + msg.text : msg.text);
           toast('语音已转成文字，请检查后点击发言');
-        } else { toast('已记录你的语音发言'); scheduleRefresh(); }
+        } else {
+          toast('已记录你的语音发言');
+          scheduleRefresh();
+          if (autoReplyRef.current && msg.turn_id && !autoReplyBusyRef.current) {
+            autoReplyBusyRef.current = true;
+            post(`/meetings/${id}/ai/reply`, {}).then((r) => {
+              if (r?.meeting) { setM(r.meeting); setLeft(r.meeting.remaining_sec ?? 0); }
+              if (r?.question) { setQuestion(r.question); setAnswerText(''); }
+            }).catch((e: any) => { toast(errMsg(e), 'err'); }).finally(() => { autoReplyBusyRef.current = false; });
+          }
+        }
       }
       return;
     }
@@ -587,12 +642,13 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
       const res = await post(`/meetings/${id}/events`, { type: 'utterance', content: t, payload: { duration_ms: 0, named: false }, client_event_id: uid() });
       recorded = true;
       if (res?.meeting) { setM(res.meeting); setLeft(res.meeting.remaining_sec ?? 0); }
-      setThinking(true);
-      const r = await post(`/meetings/${id}/ai/reply`, {});
-      if (r?.meeting) { setM(r.meeting); setLeft(r.meeting.remaining_sec ?? 0); }
-      if (r?.question) { setQuestion(r.question); setAnswerText(''); }
-      // The auto-read effect below picks up the newly written AI turn once `m` contains it, and
-      // applies the capability + authorized-voiceprint gates before any synthesis request.
+      if (autoReplyRef.current) {
+        setThinking(true);
+        const r = await post(`/meetings/${id}/ai/reply`, {});
+        if (r?.meeting) { setM(r.meeting); setLeft(r.meeting.remaining_sec ?? 0); }
+        if (r?.question) { setQuestion(r.question); setAnswerText(''); }
+      }
+      // The broadcast effect picks up newly written turns for everyone (generic or voiceprint TTS).
     } catch (e: any) {
       toast(errMsg(e), 'err');
       if (!recorded) setText(t);
@@ -677,7 +733,14 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
     autoVoiceRef.current = next;
     setAutoVoice(next);
     try { localStorage.setItem('sa_auto_voice', next ? '1' : '0'); } catch { /* storage may be unavailable */ }
-    if (!next) { setNotice(''); playback.stop(true); }
+    if (!next) { setNotice(''); autoQueueRef.current = []; playback.stop(true); }
+  };
+  const toggleAutoReply = () => {
+    const next = !autoReply;
+    autoReplyRef.current = next;
+    setAutoReply(next);
+    try { localStorage.setItem('sa_auto_reply', next ? '1' : '0'); } catch { /* storage may be unavailable */ }
+    toast(next ? '已开启自动接话：发言后由 AI 根据发言摘要回应' : '已关闭自动接话：发言后 AI 不再自动回应，可随时重新开启');
   };
 
   function toggleMic() {
@@ -734,8 +797,6 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
     return { name: actor === 'system' ? '系统' : (actor || '对方'), color: '#2f6b55', title: '', self: false };
   };
   const isOwnTurn = (t: any) => t.actor === m.role_id || (isMemberActor(t.actor) && String(t.actor).slice('member:'.length) === user?.id);
-  const isAiTurn = (t: any) => !!t && t.actor !== m.role_id && !isMemberActor(t.actor) && t.kind !== 'member';
-
   const sorted = [
     ...events.filter((e) => SYSTEM_KINDS.has(e.type) && e.type === 'system' && e.content).map((e, i) => ({ kind: 'sys' as const, e, at: Date.parse(e.created_at || '') || 0, order: 0, i })),
     ...turns.map((t, i) => ({ kind: 'turn' as const, t, at: Date.parse(t.created_at || '') || 0, order: 1, i })),
@@ -757,7 +818,8 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
         <div className="row wrap" style={{ gap: 8 }}>
           <span className="tiny" style={{ color: connColor, display: 'inline-flex', alignItems: 'center', gap: 4 }} title={room.lastError || connLabel}><span style={{ width: 7, height: 7, borderRadius: '50%', background: connColor, display: 'inline-block' }} />{connLabel}</span>
           <div className={'chip ' + (left <= 60 ? 'on' : '')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><Timer size={13} /> {mmss(left)}</div>
-          {isOwner && <button className="btn sm ghost" title={autoVoice ? '关闭角色语音自动朗读' : '开启角色语音自动朗读'} onClick={toggleAutoVoice}>{autoVoice ? <Volume2 size={14} /> : <VolumeX size={14} />} 自动朗读{autoVoice ? '开' : '关'}</button>}
+          {!ended && <button className="btn sm ghost" title={autoVoice ? '关闭语音播报' : '开启语音播报'} onClick={toggleAutoVoice}>{autoVoice ? <Volume2 size={14} /> : <VolumeX size={14} />} 自动朗读{autoVoice ? '开' : '关'}（语音播报）</button>}
+          {!ended && <button className="btn sm ghost" title={autoReply ? '关闭发言后的 AI 自动接话' : '开启发言后的 AI 自动接话'} onClick={toggleAutoReply}><MessageSquare size={14} /> 自动接话{autoReply ? '开' : '关'}</button>}
           {isOwner && <button className="btn sm ghost" disabled={sugLoading} onClick={getTips}><Lightbulb size={14} /> {sugLoading ? '想提示…' : '提示'}</button>}
           {isOwner && !ended && <button className="btn sm danger" disabled={ending} onClick={finish}><LogOut size={14} /> {ending ? '结束中…' : '结束会议'}</button>}
         </div>
@@ -779,7 +841,6 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
           if (!t.text) return null;
           const mine = isOwnTurn(t);
           const who = byActor(t.actor, t);
-          const ai = isAiTurn(t);
           const asset = assets[t.id];
           const failed = voiceFailed[t.id];
           const synthBusy = synthTurn === t.id || inflightRef.current.has(t.id);
@@ -794,7 +855,7 @@ export default function Meeting({ id, user }: { id: string; user: any }) {
             </div>
             <div className="bubble">{t.text}</div>
             {t.kind === 'interruption' && <div className="tiny muted" style={{ marginTop: 4 }}>你在对方说话时插话——留意这是有效打断还是情绪反应。</div>}
-            {ai && <VoiceControls turn={t} asset={asset} failed={failed} synthBusy={synthBusy} playing={playing} isOwner={isOwner} playingInfo={pinfo} voiceprint={asset?.is_voiceprint}
+            {t.actor !== 'system' && <VoiceControls turn={t} asset={asset} failed={failed} synthBusy={synthBusy} playing={playing} isOwner={true} playingInfo={pinfo} voiceprint={asset?.is_voiceprint}
               bound={boundRoles === null ? null : boundRoles.has(String(t.actor))} ttsUsable={ttsUsable}
               onSynthesize={() => { attemptedRef.current.add(t.id); void synth(t.id, true, true); }}
               onPlay={() => { if (asset) void playback.play(t.id, asset); }}

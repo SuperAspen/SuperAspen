@@ -15,9 +15,12 @@ import json
 import math
 import os
 import struct
+import subprocess
+import tempfile
 import threading
 import wave
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -122,9 +125,103 @@ def _transcribe_sync(audio: bytes, sample_rate: int) -> str:
     return str(result.get("text", "")).strip()
 
 
+@lru_cache(maxsize=4)
+def _sapi_resolve_voice(requested: str) -> str:
+    """Resolve a usable Windows SAPI voice without assuming a locale."""
+    if os.name != "nt":
+        return ""
+    script = (
+        "Add-Type -AssemblyName System.Speech;"
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "try { $s.GetInstalledVoices() | ForEach-Object { "
+        "$_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name } } finally { $s.Dispose() }"
+    )
+    try:
+        cp = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=min(10.0, max(3.0, settings.voice_provider_timeout)),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return ""
+    if cp.returncode != 0:
+        return ""
+    voices: list[tuple[str, str]] = []
+    for line in cp.stdout.splitlines():
+        if "|" not in line:
+            continue
+        name, culture = line.strip().split("|", 1)
+        if name:
+            voices.append((name, culture))
+    if requested:
+        return requested if any(name == requested for name, _ in voices) else ""
+    for name, culture in voices:
+        if culture.lower().startswith("zh"):
+            return name
+    return ""
+
+
+def _sapi_ready() -> bool:
+    return bool(_sapi_resolve_voice(settings.tts_sapi_voice.strip()))
+
+
+def _wav_duration_ms(data: bytes) -> int:
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            return int(w.getnframes() / w.getframerate() * 1000)
+    except Exception:
+        return max(1, len(data) // 32)
+
+
+def _sapi_synthesize_sync(text: str, voice: str) -> bytes:
+    """Synthesize on Windows SAPI in an isolated process (no network, no cloned voice)."""
+    script = (
+        "Add-Type -AssemblyName System.Speech;"
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "try {"
+        "if ($env:SA_SAPI_VOICE) { $s.SelectVoice($env:SA_SAPI_VOICE) };"
+        "$rate = 0; if ($env:SA_SAPI_RATE) { $rate = [Math]::Max(-10, [Math]::Min(10, [int]$env:SA_SAPI_RATE)) };"
+        "$s.Rate = $rate;"
+        "$s.SetOutputToWaveFile($env:SA_SAPI_OUT);"
+        "$s.Speak($env:SA_SAPI_TEXT)"
+        "} finally { $s.Dispose() }"
+    )
+    fd, out = tempfile.mkstemp(prefix="sa-sapi-", suffix=".wav")
+    os.close(fd)
+    env = dict(os.environ)
+    env["SA_SAPI_TEXT"] = text
+    env["SA_SAPI_OUT"] = out
+    env["SA_SAPI_VOICE"] = voice
+    env["SA_SAPI_RATE"] = str(settings.tts_sapi_rate)
+    try:
+        cp = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=settings.voice_provider_timeout,
+            env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if cp.returncode != 0:
+            raise ProviderError("provider_unavailable", cp.stderr.decode("utf-8", "replace")[:200])
+        data = Path(out).read_bytes()
+        if len(data) <= 44 or data[:4] != b"RIFF":
+            raise ProviderError("provider_unavailable", "empty SAPI audio")
+        return data
+    except ProviderError:
+        raise
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        raise ProviderError("provider_timeout") from exc
+    except Exception as exc:
+        raise ProviderError("provider_unavailable", str(exc)[:200]) from exc
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
 def tts_enabled() -> bool:
     p = settings.tts_provider
-    return fake_enabled(p) or (p == "dashscope" and bool(settings.dashscope_api_key))
+    return fake_enabled(p) or (p == "dashscope" and bool(settings.dashscope_api_key)) or (p == "sapi" and _sapi_ready())
 
 
 def clone_enabled() -> bool:
@@ -246,6 +343,14 @@ async def synthesize(text: str, voice_ref: str, provider: str, model: str) -> Au
         await asyncio.sleep(0)
         data = _preview_wav(text)
         return Audio(data, "audio/wav", int((len(data) - 44) / 32), "fake", model or settings.tts_model)
+    if p == "sapi":
+        if provider != "sapi":
+            raise ProviderError("provider_unavailable")
+        voice = _sapi_resolve_voice(settings.tts_sapi_voice.strip())
+        if not voice:
+            raise ProviderError("provider_unavailable", "no SAPI voice")
+        data = await asyncio.to_thread(_sapi_synthesize_sync, text, voice)
+        return Audio(data, "audio/wav", _wav_duration_ms(data), "sapi", model or settings.tts_model, voice)
     if p != "dashscope" or provider != "dashscope":
         raise ProviderError("provider_unavailable")
     try:

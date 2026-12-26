@@ -226,3 +226,56 @@ def test_members_ticket_replay_and_mic_capture(client, auth):
     assert removed.status_code == 200, removed.text
     after = client.post(f"/api/meetings/{mid}/realtime-ticket", headers=member_auth)
     assert after.status_code in (403, 404, 409, 422), after.text
+
+
+def test_broadcast_generic_tts_and_member_auto_reply(client, auth):
+    """Enhancement contract: every speaker can be broadcast and a member can ask the AI to answer."""
+    caps = client.get("/api/voice/capabilities", headers=auth).json()
+    assert caps["broadcast_default"] is True and caps["auto_reply_default"] is True
+
+    mid = _meeting(client, auth)
+    owner_turn = client.post(
+        f"/api/meetings/{mid}/events", headers=auth,
+        json={"content": "我的第一个观点是先保证会议节奏", "client_event_id": "broadcast-owner"},
+    )
+    assert owner_turn.status_code == 200, owner_turn.text
+    own_turn = owner_turn.json()["meeting"]["turns"][-1]
+    own_asset = client.post(f"/api/meetings/{mid}/turns/{own_turn['id']}/voice", headers=auth)
+    assert own_asset.status_code == 200, own_asset.text
+    assert own_asset.json()["kind"] == "generic_tts" and own_asset.json()["is_voiceprint"] is False
+
+    email = f"broadcast-{uuid.uuid4().hex[:8]}@example.com"
+    assert client.post("/api/auth/register", json={"email": email, "password": "secret123", "name": "播报成员"}).status_code in (200, 201)
+    login = client.post("/api/auth/login", json={"email": email, "password": "secret123"})
+    assert login.status_code == 200
+    member_auth = {"Authorization": "Bearer " + login.json()["token"]}
+    assert client.post(f"/api/meetings/{mid}/invite", headers=auth, json={"email": email}).status_code in (200, 201)
+
+    ticket = client.post(f"/api/meetings/{mid}/realtime-ticket", headers=member_auth).json()["ticket"]
+    with client.websocket_connect(f"/api/meetings/{mid}/realtime?ticket={ticket}") as ws:
+        ws.send_json({"type": "capture.start", "sample_rate": 16000, "channels": 1, "encoding": "pcm_s16le", "client_capture_id": "cap-broadcast"})
+        started = _until(ws, {"capture.started", "error"})
+        assert started["type"] == "capture.started", started
+        ws.send_bytes(b"\x00\x00" * 2400)
+        ws.send_json({"type": "capture.stop", "capture_id": started["capture_id"]})
+        final = _until(ws, {"transcript.final", "transcript.error"})
+        assert final["type"] == "transcript.final" and final["turn_id"], final
+
+    member_turn_id = final["turn_id"]
+    member_asset = client.post(f"/api/meetings/{mid}/turns/{member_turn_id}/voice", headers=member_auth)
+    assert member_asset.status_code == 200, member_asset.text
+    assert member_asset.json()["kind"] == "generic_tts"
+    played = client.post(
+        f"/api/meetings/{mid}/turns/{member_turn_id}/voice-playback", headers=member_auth,
+        json={"played_ranges": [{"start_ms": 0, "end_ms": member_asset.json()["duration_ms"]}], "interrupted": False},
+    )
+    assert played.status_code == 200, played.text
+
+    # The member (not only the owner) may trigger an AI follow-up based on the compressed history.
+    reply = client.post(f"/api/meetings/{mid}/ai/reply", headers=member_auth)
+    assert reply.status_code == 200, reply.text
+    assert reply.json().get("reply"), reply.text
+    meeting = client.get(f"/api/meetings/{mid}", headers=auth).json()
+    assert any(t["actor"].startswith("member:") and t["id"] == member_turn_id for t in meeting["turns"])
+    assert any(str(t.get("kind", "")).startswith("ai") for t in meeting["turns"])
+    assert client.post(f"/api/meetings/{mid}/end", headers=auth).status_code == 200

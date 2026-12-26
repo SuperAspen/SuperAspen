@@ -96,7 +96,8 @@ SuperAspen/
 - `LLM_PROVIDER`：默认 `local`；显式 `SUPERASPEN_PROVIDER=dashscope` + `DASHSCOPE_API_KEY` 可走 DashScope 兼容接口（代码存在但未在本次交付中实测）
 - `SUPERASPEN_DEMO_EMAIL` / `SUPERASPEN_DEMO_PASSWORD`：演示账号
 - `VOICE_ENABLED`：语音会议扩展开关，默认 `true`（关闭后语音接口返回不可用）
-- `ASR_PROVIDER` / `TTS_PROVIDER` / `VOICE_CLONE_PROVIDER`：`ASR_PROVIDER` 默认 `whisper`（本机离线转写，开麦说完后自动把中文语音变成会议发言）；`local` 表示显式关闭识别；配置 `DASHSCOPE_API_KEY` 并设为 `dashscope` 可启用云端实时识别。`TTS_PROVIDER` / `VOICE_CLONE_PROVIDER` 默认 `local`（不调用外部服务）；`fake` 提供方仅用于测试环境（`SUPERASPEN_TESTING=1`）
+- `ASR_PROVIDER` / `TTS_PROVIDER` / `VOICE_CLONE_PROVIDER`：`ASR_PROVIDER` 默认 `whisper`（本机离线转写，开麦说完后自动把中文语音变成会议发言）；`local` 表示显式关闭识别；配置 `DASHSCOPE_API_KEY` 并设为 `dashscope` 可启用云端实时识别。Windows 上 `TTS_PROVIDER` 默认 `sapi`（本机中文语音播报，无需外部密钥；可用 `TTS_SAPI_VOICE` / `TTS_SAPI_RATE` 调整声线和语速），其他平台默认 `local`；配置 `DASHSCOPE_API_KEY` 并设为 `dashscope` 可使用云端合成。`VOICE_CLONE_PROVIDER` 默认跟随 `TTS_PROVIDER`；`fake` 提供方仅用于测试环境（`SUPERASPEN_TESTING=1`）
+- `VOICE_BROADCAST_DEFAULT` / `VOICE_AUTO_REPLY_DEFAULT`：进入语音会议时默认开启「语音播报」（发言和 AI 回复自动转成声音播放）和「自动接话」（成员开麦发言结束后由大模型针对前文回应）；两者都可在会议顶部实时开关。`LLM_RECENT_TURNS` 限制带给模型的近期真实对话条数，`LLM_SUMMARY_MAX_CHARS` 限制更早历史的摘要字符数，以控制上下文用量
 - `ASR_MODEL` / `TTS_MODEL` / `DASHSCOPE_REGION`：语音模型与地域，默认 `base`（Whisper，可改为 `small` 等，越大越准但越慢）/ `cosyvoice-v3-flash` / `beijing`
 - `WHISPER_DOWNLOAD_ROOT`：离线 Whisper 模型权重目录，默认 `~/.cache/whisper`，目录内需有 `base.pt`（或与 `ASR_MODEL` 同名的 `.pt`）；安装可选依赖：`pip install -r backend/requirements-whisper.txt`
 - `DASHSCOPE_ASR_WS_URL`：实时转写 WebSocket 地址，默认阿里云 DashScope 实时端点

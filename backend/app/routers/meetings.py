@@ -11,12 +11,13 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..deps import get_current_user
+from ..config import settings
 from ..models import (
     Analysis, Event, GrowthEvidence, Meeting, MeetingMember, Participant, PersonalCopy, Question, SettingRule,
     Template, TemplateRevision, Turn, UsageRecord, User,
 )
 from ..schemas import AIPlaybackIn, AudioEndIn, BranchIn, CorrectionIn, EventIn, MeetCreateIn, QuestionAnswerIn, SummaryIn
-from ..services.ai import LocalFacilitator, _clip, get_provider
+from ..services.ai import DashScopeLLM, LocalFacilitator, _clip, get_provider
 from ..services.validation import sanitize_public
 
 router = APIRouter(prefix="/meetings", tags=["meetings"])
@@ -287,6 +288,45 @@ def start_meeting(mid: str, user: User = Depends(get_current_user), db: Session 
     return meeting_out(m, db)
 
 
+def _compact_history(db: Session, m: Meeting, turns: list[Turn], provider, user: User) -> str:
+    """For cloud models keep only a rolling summary plus the newest turns verbatim.
+
+    The summary is persisted as an internal ``llm.memory`` event so later calls do not resend
+    already-compressed history. The deterministic local facilitator never needs this.
+    """
+    recent_n = max(2, int(settings.llm_recent_turns))
+    if len(turns) <= recent_n:
+        return "\n".join(f"{t.turn_no}. {t.actor}: {t.text}" for t in turns)
+    older, recent = turns[:-recent_n], turns[-recent_n:]
+    prev_ev = db.query(Event).filter(Event.meeting_id == m.id, Event.type == "llm.memory").order_by(Event.seq.desc()).first()
+    covered = int((prev_ev.payload or {}).get("covered_turn_no", 0)) if prev_ev else 0
+    summary = (prev_ev.content if prev_ev else "") or ""
+    added = [t for t in older if int(t.turn_no) > covered]
+    if added:
+        delta = "\n".join(f"{t.actor}: {_clip(t.text, 140)}" for t in added if (t.text or "").strip())
+        if isinstance(provider, DashScopeLLM):
+            try:
+                summary = provider.chat([
+                    {"role": "system", "content": "你是会议纪要压缩器。请把旧摘要和新增发言合并成简洁要点，只保留主要观点、分歧、决定和待办；不要遗漏关键数字与立场。"},
+                    {"role": "user", "content": f"已有摘要：\n{summary or '（无）'}\n\n新增发言：\n{delta[:3500]}\n\n请输出不超过{settings.llm_summary_max_chars}字的中文摘要。"},
+                ]).strip()[:settings.llm_summary_max_chars]
+                db.add(UsageRecord(owner_id=user.id, meeting_id=m.id, kind="llm_summary", provider=provider.name,
+                                   model=getattr(provider, "model", ""), quantity=len(delta), unit="chars", billable=True,
+                                   detail={"compressed_turns": len(added), "covered_turn_no": older[-1].turn_no}))
+            except Exception:
+                pass
+        if not isinstance(provider, DashScopeLLM) or not summary:
+            merged = (summary + "\n" if summary else "") + delta
+            summary = merged[-settings.llm_summary_max_chars:]
+        seq = (db.query(func.max(Event.seq)).filter(Event.meeting_id == m.id).scalar() or 0) + 1
+        db.add(Event(meeting_id=m.id, seq=seq, type="llm.memory", actor="system", actor_name="系统", content=summary,
+                     payload={"covered_turn_no": older[-1].turn_no, "through_turn_id": older[-1].id,
+                              "compressed_turns": len(added), "recent_kept": recent_n}))
+        db.flush()
+    recent_text = "\n".join(f"{t.actor}: {t.text}" for t in recent)
+    return f"【较早发言摘要（已压缩{len(older)}条）】\n{summary}\n【最近{len(recent)}条发言】\n{recent_text}"
+
+
 @router.post("/{mid}/events")
 def post_event(mid: str, payload: EventIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     m = _own_meeting(mid, user, db)
@@ -325,15 +365,24 @@ def audio_end(mid: str, payload: AudioEndIn, user: User = Depends(get_current_us
 
 @router.post("/{mid}/ai/reply")
 def ai_reply(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    m = _own_meeting(mid, user, db)
+    m = db.get(Meeting, mid)
+    if not m:
+        raise HTTPException(404, "会议不存在")
+    if m.owner_id != user.id and not db.query(MeetingMember).filter(
+            MeetingMember.meeting_id == m.id, MeetingMember.user_id == user.id, MeetingMember.removed_at.is_(None)).first():
+        raise HTTPException(404, "会议不存在")
     if m.status != "running":
         raise HTTPException(409, "会议未在进行中")
+    return _generate_ai_reply(m, user, db)
+
+
+def _generate_ai_reply(m: Meeting, user: User, db: Session) -> dict:
     participants = db.query(Participant).filter(Participant.meeting_id == m.id).all()
     player = next((p for p in participants if p.seat == "player"), None)
     host = next((p for p in participants if p.seat == "host"), None)
     ais = [p for p in participants if p.seat == "ai"]
     turns = db.query(Turn).filter(Turn.meeting_id == m.id).order_by(Turn.turn_no.asc()).all()
-    if not turns or turns[-1].actor == m.role_id:
+    if not turns or turns[-1].actor == m.role_id or str(turns[-1].actor).startswith("member:"):
         # Player just spoke; AI must respond.
         pass
     else:
@@ -346,7 +395,7 @@ def ai_reply(mid: str, user: User = Depends(get_current_user), db: Session = Dep
         speaker = host or (ais[0] if ais else None)
     if not speaker:
         raise HTTPException(400, "该会议没有可发言的 AI 角色")
-    player_turns = [t for t in turns if t.actor == m.role_id]
+    player_turns = [t for t in turns if t.actor == m.role_id or str(t.actor).startswith("member:")]
     last_player = player_turns[-1] if player_turns else None
     player_text = last_player.text if last_player else ""
     progress = max(0, len(player_turns) - 1)
@@ -362,9 +411,10 @@ def ai_reply(mid: str, user: User = Depends(get_current_user), db: Session = Dep
         cfg = sanitize_public(m.config_snapshot or {}, role_id=speaker.role_id, variant_key=m.variant_key, owner=False)
         cfg.pop("evaluation", None)
         try:
+            compact = _compact_history(db, m, turns, provider, user)
             text = provider.chat([
                 {"role": "system", "content": sys},
-                {"role": "user", "content": f"你的角色：{speaker.title}/{speaker.stance}/{speaker.style}\n会议配置：{json.dumps(cfg, ensure_ascii=False)[:3500]}\n历史：{json.dumps(history[-8:], ensure_ascii=False)}\n玩家刚说：{player_text}\n请以{speaker.name}身份回应。"},
+                {"role": "user", "content": f"你的角色：{speaker.title}/{speaker.stance}/{speaker.style}\n会议配置：{json.dumps(cfg, ensure_ascii=False)[:3500]}\n对话记忆（较早发言已压缩为摘要，最近发言保留原话）：\n{compact}\n玩家刚说：{player_text}\n请以{speaker.name}身份回应。"},
             ])
             text = str(text).strip()[:600] or "请继续说明你的依据。"
         except Exception:

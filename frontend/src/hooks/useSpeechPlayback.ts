@@ -44,6 +44,8 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
   const rangesRef = useRef<[number, number][]>([]);
   const generationRef = useRef(0);
   const chainRef = useRef<Promise<void>>(Promise.resolve());
+  const idleRef = useRef<Promise<void>>(Promise.resolve());
+  const idleResolveRef = useRef<(() => void) | null>(null);
   const endedRef = useRef(false);
   const cbRef = useRef({ onReported, onError });
   cbRef.current = { onReported, onError };
@@ -82,6 +84,12 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
     if (objectUrlRef.current) { URL.revokeObjectURL(objectUrlRef.current); objectUrlRef.current = null; }
   }, []);
 
+  const finishIdle = useCallback(() => {
+    const done = idleResolveRef.current;
+    idleResolveRef.current = null;
+    done?.();
+  }, []);
+
   /** Stop current audio, collect the real heard segment, and report an interruption. */
   const stop = useCallback((interrupted = true) => {
     const audio = audioRef.current;
@@ -108,18 +116,26 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
     rangesRef.current = [];
     endedRef.current = true;
     release();
+    finishIdle();
     const ms = cur;
     setInfo((p) => (p && p.assetId === assetId ? { ...p, status: wasEnded ? 'ended' : interrupted ? 'paused' : 'ended', currentMs: ms } : p));
     if (interrupted && !wasEnded) report(ranges, true, turnId, assetId, durationMsRef.current);
     else report(ranges, false, turnId, assetId, durationMsRef.current);
-  }, [release, report]);
+  }, [finishIdle, release, report]);
 
-  const play = useCallback(async (turnId: string, asset: Pick<SpeechAsset, 'id'> & { duration_ms?: number }, opts: { autoplay?: boolean } = {}) => {
+  const play = useCallback(async (turnId: string, asset: Pick<SpeechAsset, 'id'> & { duration_ms?: number }, opts: { autoplay?: boolean; wait?: boolean } = {}) => {
     if (!asset?.id) return;
     const assetId = asset.id;
     // Interrupt anything currently playing before switching.
-    if (audioRef.current) stop(true);
     const gen = ++generationRef.current;
+    if (audioRef.current) {
+      if (opts.wait) await idleRef.current;
+      else stop(true);
+    }
+    if (gen !== generationRef.current) return;
+    let resolveIdle: () => void = () => {};
+    idleRef.current = new Promise<void>((resolve) => { resolveIdle = resolve; });
+    idleResolveRef.current = resolveIdle;
     turnIdRef.current = turnId; assetIdRef.current = assetId; durationMsRef.current = asset.duration_ms || 0;
     rangesRef.current = []; segmentStartRef.current = null; endedRef.current = false;
     setInfo({ turnId, assetId, durationMs: asset.duration_ms, status: 'loading', currentMs: 0 });
@@ -131,9 +147,10 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
       const msg = voiceError(e, '语音加载失败');
       setInfo({ turnId, assetId, durationMs: asset.duration_ms, status: 'error', currentMs: 0, error: msg });
       cbRef.current.onError?.(msg);
+      finishIdle();
       return;
     }
-    if (gen !== generationRef.current) return;
+    if (gen !== generationRef.current) { finishIdle(); return; }
     release();
     const url = URL.createObjectURL(blob); objectUrlRef.current = url;
     if (!durationMsRef.current) {
@@ -172,6 +189,7 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
       const ranges = rangesRef.current.slice(); rangesRef.current = [];
       setInfo((p) => (p && p.assetId === assetId ? { ...p, status: 'ended', currentMs: end } : p));
       report(ranges, false, turnId, assetId, end);
+      finishIdle();
       release();
     };
     try {
@@ -180,13 +198,16 @@ export function useSpeechPlayback({ meetingId, onReported, onError }: Options) {
       if (gen !== generationRef.current) return;
       if (e?.name === 'NotAllowedError') {
         setInfo((p) => (p && p.assetId === assetId ? { ...p, status: 'blocked' } : p));
+        finishIdle();
       } else {
         const msg = voiceError(e, '无法播放语音');
         setInfo((p) => (p && p.assetId === assetId ? { ...p, status: 'error', error: msg } : p));
         cbRef.current.onError?.(msg);
+        finishIdle();
       }
     }
-  }, [meetingId, release, report, stop]);
+    if (opts.wait) await idleRef.current;
+  }, [finishIdle, meetingId, release, report, stop]);
 
   /** Resume a playback that the browser blocked for autoplay policy (must be called from a click). */
   const resume = useCallback(async () => {

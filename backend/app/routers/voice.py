@@ -154,6 +154,8 @@ def voice_capabilities(user: User = Depends(get_current_user)):
             "clone": settings.voice_clone_provider, "asr_model": settings.asr_model, "tts_model": settings.tts_model,
             "asr_available": settings.voice_enabled and speech.asr_enabled(),
             "tts_available": settings.voice_enabled and speech.tts_enabled(),
+            "broadcast_default": bool(settings.voice_broadcast_default),
+            "auto_reply_default": bool(settings.voice_auto_reply_default),
             "clone_available": settings.voice_enabled and speech.clone_enabled(),
             "realtime_available": settings.voice_enabled and speech.asr_enabled(),
             "ffmpeg_available": _ffmpeg_ok(), "retention_days": settings.voice_retention_days,
@@ -517,29 +519,80 @@ async def _synthesize_tts(db: Session, m: Meeting, t: Turn, act: MeetingRoleVoic
         return None, last_code
 
 
+async def _synthesize_generic_tts(db: Session, m: Meeting, t: Turn, requester: User) -> tuple[SpeechAsset | None, str]:
+    """Broadcast a turn with a provider voice when no authorized voiceprint is available.
+
+    This is explicitly a generic voice (``is_voiceprint=False``) and is never reported as a
+    cloned voice. Output is cached by turn/text/provider/voice/model so replay does not bill twice.
+    """
+    if not speech.tts_enabled():
+        return None, "provider_unavailable"
+    provider = "dashscope" if settings.tts_provider == "dashscope" else ("fake" if speech.fake_enabled(settings.tts_provider) else settings.tts_provider)
+    # SAPI speaks with the configured local voice rather than the cloud TTS model.
+    model = settings.voice_broadcast_voice if provider == "sapi" else settings.tts_model
+    text = (t.text or "").strip()
+    key = hashlib.sha256(f"generic|{t.id}|{hashlib.sha256(text.encode()).hexdigest()}|{provider}|{model}|{settings.voice_broadcast_voice}|wav".encode()).hexdigest()
+    existing = db.query(SpeechAsset).filter(SpeechAsset.cache_id == key, SpeechAsset.deleted_at.is_(None), SpeechAsset.kind == "generic_tts", SpeechAsset.status == "ready").first()
+    if existing:
+        if not (t.meta or {}).get("voice"):
+            t.meta = {**(t.meta or {}), "voice": {"asset_id": existing.id, "state": "ready", "is_voiceprint": False, "provider": existing.provider, "model": existing.model}}
+            db.commit()
+        return existing, ""
+    last_code = "provider_unavailable"
+    for attempt in range(1 + settings.voice_provider_retries):
+        try:
+            audio = await speech.synthesize(text, settings.voice_broadcast_voice, provider, model)
+            key_file = f"{key}.wav"
+            _write_atomic(settings.tts_cache_dir, key_file, audio.data)
+            db.add(SpeechTtsCache(owner_id=requester.id, meeting_id=m.id, cache_key=key, provider=provider, model=model,
+                                  voice_key=settings.voice_broadcast_voice, text_hash=hashlib.sha256(text.encode()).hexdigest(),
+                                  storage_key=key_file, mime=audio.mime, size=len(audio.data), duration_ms=audio.duration_ms))
+            asset = SpeechAsset(owner_id=requester.id, meeting_id=m.id, turn_id=t.id, kind="generic_tts", status="ready",
+                                storage_key=key_file, mime=audio.mime, size=len(audio.data), duration_ms=audio.duration_ms,
+                                provider=provider, model=model, cache_id=key, checksum=hashlib.sha256(audio.data).hexdigest())
+            db.add(asset); db.flush()
+            db.add(UsageRecord(owner_id=requester.id, meeting_id=m.id, kind="tts", provider=provider, model=model,
+                               quantity=len(text), unit="characters", billable=provider != "fake",
+                               request_id=audio.request_id, detail={"turn_id": t.id, "attempt": attempt + 1, "result": "success", "mode": "broadcast", "requester": requester.id}))
+            t.meta = {**(t.meta or {}), "voice": {"asset_id": asset.id, "state": "ready", "is_voiceprint": False, "provider": provider, "model": model}}
+            t.duration_ms = audio.duration_ms
+            _emit_voice(db, m, "voice.ready", t.actor, {"turn_id": t.id, "asset_id": asset.id, "role_id": t.actor, "is_voiceprint": False,
+                                                        "cached": False, "provider": provider, "model": model,
+                                                        "duration_ms": asset.duration_ms, "content_hash": asset.checksum},
+                        turn_id=t.id, actor_name=_actor_name(db, m, t.actor))
+            db.commit(); db.refresh(asset)
+            return asset, ""
+        except speech.ProviderError as exc:
+            last_code = exc.code
+            db.add(UsageRecord(owner_id=requester.id, meeting_id=m.id, kind="tts", provider=provider, model=model,
+                               quantity=len(text), unit="characters", billable=provider != "fake",
+                               detail={"turn_id": t.id, "attempt": attempt + 1, "result": last_code, "mode": "broadcast", "requester": requester.id}))
+            db.commit()
+    return None, last_code
+
+
 @router.post("/meetings/{mid}/turns/{tid}/voice")
 async def synthesize_voice(mid: str, tid: str, payload: VoicePlaybackIn | None = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    m = _owner(mid, user, db)
+    m, _access = _meeting(mid, user, db)
     t = db.get(Turn, tid)
     if not t or t.meeting_id != m.id:
         raise HTTPException(404, "回合不存在")
-    if t.kind == "member" or (t.meta or {}).get("source") == "mic_asr":
-        _err(422, "voiceprint_unavailable", "真实成员发言不合成角色声纹")
     if m.status == "ended":
         _err(409, "meeting_ended", "会议已结束")
     part = db.query(Participant).filter(Participant.meeting_id == m.id, Participant.role_id == t.actor, Participant.seat != "player").first()
-    if not part or part.seat == "player":
-        _err(422, "voiceprint_unavailable", "仅 AI 角色回合可合成声纹语音")
-    act = db.query(MeetingRoleVoice).filter(MeetingRoleVoice.meeting_id == m.id, MeetingRoleVoice.role_id == t.actor).first()
-    if not act:
-        _err(422, "voiceprint_unavailable", "该角色未绑定可用声纹")
     if not t.text.strip():
         _err(422, "empty_text", "该回合没有可合成文本")
-    asset, code = await _synthesize_tts(db, m, t, act, user)
+    act = None
+    if part and part.seat != "player" and not t.kind == "member":
+        act = db.query(MeetingRoleVoice).filter(MeetingRoleVoice.meeting_id == m.id, MeetingRoleVoice.role_id == t.actor).first()
+    if act:
+        asset, code = await _synthesize_tts(db, m, t, act, user)
+    else:
+        asset, code = await _synthesize_generic_tts(db, m, t, user)
     if not asset:
         # Persist failure event and broadcast only once per (turn, code) — retried failures broadcast again as latest status.
-        e = _emit_voice(db, m, "voice.failed", t.actor, {"turn_id": t.id, "role_id": t.actor, "error_code": code, "is_voiceprint": True},
-                        turn_id=t.id, actor_name=part.name)
+        e = _emit_voice(db, m, "voice.failed", t.actor, {"turn_id": t.id, "role_id": t.actor, "error_code": code, "is_voiceprint": bool(act)},
+                        turn_id=t.id, actor_name=part.name if part else _actor_name(db, m, t.actor))
         db.commit()
         _broadcast_new_frames(db, m)
         _err(502 if code.startswith("provider") else 422, code, "角色声纹语音生成失败，可改用普通音色或稍后重试")
@@ -584,7 +637,7 @@ def voice_playback(mid: str, tid: str, payload: VoicePlaybackReportIn, user: Use
         raise HTTPException(404, "回合不存在")
     if not payload.played_ranges:
         _err(422, "invalid_ranges", "未提供实际播放区间")
-    asset = db.query(SpeechAsset).filter(SpeechAsset.meeting_id == m.id, SpeechAsset.turn_id == t.id, SpeechAsset.kind == "ai_tts", SpeechAsset.status == "ready").order_by(SpeechAsset.created_at.desc()).first()
+    asset = db.query(SpeechAsset).filter(SpeechAsset.meeting_id == m.id, SpeechAsset.turn_id == t.id, SpeechAsset.kind.in_(["ai_tts", "generic_tts"]), SpeechAsset.status == "ready").order_by(SpeechAsset.created_at.desc()).first()
     if not asset:
         _err(422, "voiceprint_unavailable", "该回合尚未生成可播放的角色语音")
     duration = max(asset.duration_ms, t.duration_ms, 1)
