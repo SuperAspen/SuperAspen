@@ -10,7 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import settings
 from .database import Base, SessionLocal, engine
-from .routers import auth, growth, media, meetings, templates
+from .routers import auth, growth, media, meetings, templates, voice
 from .seeds import seed_demo, seed_templates
 
 
@@ -68,7 +68,10 @@ def meta():
     return {
         "name": "SuperAspen", "tagline": "在真实的会议里，练习更清晰的表达",
         "provider": settings.provider,
-        "voice": {"asr": "web_speech_recognition (browser)", "tts": "speech_synthesis (browser)", "cloud_asr": False, "cloud_tts": False},
+        "voice": {"asr": settings.asr_provider, "tts": settings.tts_provider, "clone": settings.voice_clone_provider,
+                  "cloud_asr": settings.asr_provider == "dashscope" and bool(settings.dashscope_api_key),
+                  "cloud_tts": settings.tts_provider == "dashscope" and bool(settings.dashscope_api_key),
+                  "enabled": settings.voice_enabled},
         "notice": "默认本地模式：AI 陪练与复盘使用确定性本地规则，不调用外部大模型、不上传云端。",
     }
 
@@ -78,3 +81,4 @@ app.include_router(templates.router, prefix="/api")
 app.include_router(media.router, prefix="/api")
 app.include_router(meetings.router, prefix="/api")
 app.include_router(growth.router, prefix="/api")
+app.include_router(voice.router, prefix="/api")

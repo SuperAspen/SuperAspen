@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .database import Base
@@ -285,3 +285,203 @@ class SettingRule(Base):
     key: Mapped[str] = mapped_column(String(80), primary_key=True)
     value: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+# ---------------- collaborative room + private voice ----------------
+class MeetingMember(Base):
+    __tablename__ = "meeting_members"
+    __table_args__ = (UniqueConstraint("meeting_id", "user_id", name="uq_meeting_member"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20), default="member")
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RoomState(Base):
+    __tablename__ = "room_states"
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), primary_key=True)
+    cursor: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class RoomFrame(Base):
+    __tablename__ = "room_frames"
+    __table_args__ = (UniqueConstraint("meeting_id", "cursor", name="uq_room_frame_cursor"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    cursor: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(50))
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RoomTicket(Base):
+    __tablename__ = "realtime_tickets"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    ticket_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class VoiceProfile(Base):
+    __tablename__ = "voice_profiles"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    active_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class VoiceProfileVersion(Base):
+    __tablename__ = "voice_profile_versions"
+    __table_args__ = (UniqueConstraint("profile_id", "version", name="uq_voice_profile_version"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    profile_id: Mapped[str] = mapped_column(ForeignKey("voice_profiles.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    provider: Mapped[str] = mapped_column(String(40), default="local")
+    provider_voice_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    model: Mapped[str] = mapped_column(String(80), default="")
+    sample_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sample_mime: Mapped[str] = mapped_column(String(80), default="audio/wav")
+    sample_size: Mapped[int] = mapped_column(Integer, default=0)
+    sample_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    preview_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    preview_mime: Mapped[str] = mapped_column(String(80), default="audio/wav")
+    failure_reason: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VoiceBinding(Base):
+    __tablename__ = "voice_bindings"
+    __table_args__ = (UniqueConstraint("scope", "target_id", "role_id", name="uq_voice_binding_target"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    scope: Mapped[str] = mapped_column(String(20))
+    target_id: Mapped[str] = mapped_column(String(36), index=True)
+    role_id: Mapped[str] = mapped_column(String(80))
+    profile_id: Mapped[str] = mapped_column(ForeignKey("voice_profiles.id"), index=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey("voice_profile_versions.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class SpeechCapture(Base):
+    __tablename__ = "speech_captures"
+    __table_args__ = (
+        Index("uq_active_capture", "meeting_id", "user_id", unique=True,
+              sqlite_where=text("state IN ('recording','uploading','finalizing')"),
+              postgresql_where=text("state IN ('recording','uploading','finalizing')")),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    client_capture_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    state: Mapped[str] = mapped_column(String(20), default="recording")
+    asset_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    turn_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    byte_count: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_code: Mapped[str] = mapped_column(String(80), default="")
+
+
+class SpeechAsset(Base):
+    __tablename__ = "speech_assets"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    capture_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    turn_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(30), default="player_utterance")
+    status: Mapped[str] = mapped_column(String(20), default="ready")
+    storage_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mime: Mapped[str] = mapped_column(String(80), default="audio/wav")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    provider: Mapped[str] = mapped_column(String(40), default="")
+    model: Mapped[str] = mapped_column(String(80), default="")
+    voice_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    cache_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    checksum: Mapped[str] = mapped_column(String(64), default="")
+    error_code: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SpeechTtsCache(Base):
+    __tablename__ = "speech_tts_cache"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    cache_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    provider: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(80), default="")
+    voice_key: Mapped[str] = mapped_column(String(160), default="")
+    text_hash: Mapped[str] = mapped_column(String(64))
+    storage_key: Mapped[str] = mapped_column(String(255))
+    mime: Mapped[str] = mapped_column(String(80), default="audio/wav")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    use_count: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class VoiceCleanupJob(Base):
+    __tablename__ = "voice_cleanup_jobs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    target_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MeetingRoleVoice(Base):
+    __tablename__ = "meeting_role_voices"
+    __table_args__ = (UniqueConstraint("meeting_id", "role_id", name="uq_meeting_role_voice"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    role_id: Mapped[str] = mapped_column(String(80))
+    voice_profile_version_id: Mapped[str] = mapped_column(String(36))
+    provider: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(80), default="")
+    voice_ref: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class MicSegment(Base):
+    __tablename__ = "mic_segments"
+    __table_args__ = (UniqueConstraint("meeting_id", "capture_id", "segment_index", name="uq_mic_segment"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), index=True)
+    capture_id: Mapped[str] = mapped_column(String(100), index=True)
+    segment_index: Mapped[int] = mapped_column(Integer, default=0)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    turn_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    provider: Mapped[str] = mapped_column(String(40), default="")
+    model: Mapped[str] = mapped_column(String(80), default="")
+    language: Mapped[str] = mapped_column(String(20), default="zh-CN")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

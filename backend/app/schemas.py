@@ -154,3 +154,42 @@ class RulesIn(BaseModel):
     coaching_guidance: str = "autonomous"
     auto_questions: bool = True
     retention_audio_days: int = 30
+
+
+class InviteIn(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+
+
+class CaptureStartIn(BaseModel):
+    client_capture_id: str | None = Field(default=None, max_length=100)
+
+
+class CaptureCancelIn(BaseModel):
+    client_capture_id: str | None = None
+    reason: str = "cancelled"
+
+
+class VoiceProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    consent: bool = False
+
+
+class VoiceBindingIn(BaseModel):
+    scope: str = "copy"
+    target_id: str | None = None
+    role_id: str | None = Field(default=None, max_length=80)
+    profile_id: str | None = None
+
+
+class VoicePlaybackIn(BaseModel):
+    event_id: str | None = None
+    turn_id: str | None = None
+    turn_no: int | None = None
+    text: str | None = None
+
+
+class VoicePlaybackReportIn(BaseModel):
+    played_text: str = ""
+    played_ranges: list[dict[str, Any]] = []
+    duration_ms: int = 0
+    interrupted: bool = False

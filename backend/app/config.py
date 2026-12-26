@@ -34,6 +34,25 @@ class Settings:
     llm_provider: str = os.getenv("LLM_PROVIDER", "local")
     asr_provider: str = os.getenv("ASR_PROVIDER", "local")
     tts_provider: str = os.getenv("TTS_PROVIDER", "local")
+    asr_model: str = os.getenv("ASR_MODEL", "qwen3-asr-flash-realtime")
+    tts_model: str = os.getenv("TTS_MODEL", "cosyvoice-v3-flash")
+    voice_clone_provider: str = os.getenv("VOICE_CLONE_PROVIDER", os.getenv("TTS_PROVIDER", "local"))
+    dashscope_ws_url: str = os.getenv("DASHSCOPE_ASR_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
+    dashscope_http_base: str = os.getenv("DASHSCOPE_HTTP_BASE", "https://dashscope.aliyuncs.com/api/v1")
+    voice_ffmpeg_bin: str = os.getenv("FFMPEG_BIN", "ffmpeg")
+    voice_max_capture_seconds: int = int(os.getenv("VOICE_MAX_CAPTURE_SECONDS", "120"))
+    voice_max_capture_bytes: int = int(os.getenv("VOICE_MAX_CAPTURE_BYTES", str(10 * 1024 * 1024)))
+    voice_sample_ttl_days: int = int(os.getenv("VOICE_SAMPLE_TTL_DAYS", "7"))
+    voice_retention_days: int = int(os.getenv("VOICE_RETENTION_DAYS", "30"))
+    voice_ticket_seconds: int = int(os.getenv("VOICE_TICKET_SECONDS", "60"))
+    voice_single_worker: bool = os.getenv("VOICE_SINGLE_WORKER", "true").lower() not in ("0", "false", "no")
+    voice_enabled: bool = os.getenv("VOICE_ENABLED", "true").lower() not in ("0", "false", "no")
+    asr_region: str = os.getenv("DASHSCOPE_REGION", "beijing")
+    tts_region: str = os.getenv("DASHSCOPE_REGION", "beijing")
+    voice_provider_retries: int = int(os.getenv("VOICE_PROVIDER_RETRIES", "1"))
+    voice_provider_timeout: float = float(os.getenv("VOICE_PROVIDER_TIMEOUT", "8"))
+    voice_capture_idle_timeout: float = float(os.getenv("VOICE_CAPTURE_IDLE_TIMEOUT", "30"))
+    testing: bool = os.getenv("SUPERASPEN_TESTING", "").lower() in ("1", "true", "yes")
     storage_provider: str = os.getenv("STORAGE_PROVIDER", "local")
     dashscope_api_key: str = os.getenv("DASHSCOPE_API_KEY", "")
     oss_endpoint: str = os.getenv("OSS_ENDPOINT", "")
@@ -52,6 +71,18 @@ class Settings:
     @property
     def export_dir(self) -> Path:
         return EXPORT_DIR
+
+    @property
+    def voice_sample_dir(self) -> Path:
+        return self.data_dir / "private" / "voice_samples"
+
+    @property
+    def speech_dir(self) -> Path:
+        return self.data_dir / "private" / "speech"
+
+    @property
+    def tts_cache_dir(self) -> Path:
+        return self.data_dir / "private" / "tts_cache"
 
     @property
     def provider(self) -> str:

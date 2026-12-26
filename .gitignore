@@ -24,3 +24,6 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 *.log
+
+# 端到端验收临时产物
+.e2e-data/

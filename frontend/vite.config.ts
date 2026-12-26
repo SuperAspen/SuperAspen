@@ -7,6 +7,8 @@ const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:8000';
 
 export default defineConfig({
   plugins: [react()],
-  server: { port: 5173, proxy: { '/api': apiTarget } },
-  preview: { port: 4173, proxy: { '/api': apiTarget } },
+  // `ws: true` is required for the authenticated meeting room socket; without
+  // it the REST API works while every realtime connection fails in dev/proxy mode.
+  server: { port: 5173, proxy: { '/api': { target: apiTarget, ws: true } } },
+  preview: { port: 4173, proxy: { '/api': { target: apiTarget, ws: true } } },
 });

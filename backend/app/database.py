@@ -11,7 +11,7 @@ if url.startswith("postgres://"):
 elif url.startswith("postgresql://") and "+psycopg" not in url:
     url = url.replace("postgresql://", "postgresql+psycopg://", 1)
 
-kwargs = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {"pool_pre_ping": True}
+kwargs = {"connect_args": {"check_same_thread": False, "timeout": 30}} if url.startswith("sqlite") else {"pool_pre_ping": True}
 engine = create_engine(url, **kwargs)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
@@ -26,3 +26,17 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+from sqlalchemy import event as _sa_event
+
+
+@_sa_event.listens_for(SessionLocal, "after_commit")
+def _broadcast_room_frames(session):
+    mids = session.info.pop("room_dirty", set())
+    for mid in mids:
+        try:
+            from .services.room import broadcast_committed
+            broadcast_committed(mid)
+        except Exception:
+            pass

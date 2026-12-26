@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import get_current_user
 from ..models import (
-    Analysis, Event, GrowthEvidence, Meeting, Participant, PersonalCopy, Question, SettingRule,
+    Analysis, Event, GrowthEvidence, Meeting, MeetingMember, Participant, PersonalCopy, Question, SettingRule,
     Template, TemplateRevision, Turn, UsageRecord, User,
 )
 from ..schemas import AIPlaybackIn, AudioEndIn, BranchIn, CorrectionIn, EventIn, MeetCreateIn, QuestionAnswerIn, SummaryIn
@@ -108,6 +108,8 @@ def _add_event(db: Session, m: Meeting, type_: str, actor: str, content: str = "
               content=content, payload=payload or {}, turn_id=turn_id, client_event_id=client_event_id)
     db.add(e)
     db.flush()
+    from ..services.room import publish_event
+    publish_event(db, m, e)
     return e
 
 
@@ -221,6 +223,8 @@ def create_meeting(payload: MeetCreateIn, user: User = Depends(get_current_user)
     db.add(m)
     db.flush()
     _build_participants(db, m, content, role_id)
+    from .voice import freeze_voice_bindings
+    freeze_voice_bindings(db, m, user.id)
     db.commit()
     db.refresh(m)
     return meeting_out(m, db)
@@ -228,7 +232,10 @@ def create_meeting(payload: MeetCreateIn, user: User = Depends(get_current_user)
 
 @router.get("")
 def list_meetings(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.query(Meeting).filter(Meeting.owner_id == user.id).order_by(Meeting.created_at.desc()).all()
+    owned = db.query(Meeting).filter(Meeting.owner_id == user.id).all()
+    joined_ids = [x.meeting_id for x in db.query(MeetingMember).filter(MeetingMember.user_id == user.id, MeetingMember.removed_at.is_(None)).all()]
+    joined = db.query(Meeting).filter(Meeting.id.in_(joined_ids)).all() if joined_ids else []
+    rows = sorted({x.id: x for x in [*owned, *joined]}.values(), key=lambda x: x.created_at, reverse=True)
     items = []
     for m in rows:
         player = next((p for p in db.query(Participant).filter(Participant.meeting_id == m.id).all() if p.seat == "player"), None)
@@ -240,13 +247,19 @@ def list_meetings(user: User = Depends(get_current_user), db: Session = Depends(
             "created_at": m.created_at.isoformat(), "started_at": m.started_at.isoformat() if m.started_at else None,
             "ended_at": m.ended_at.isoformat() if m.ended_at else None,
             "overall_score": (anal.report or {}).get("overall_score") if anal and anal.kind == "review" and anal.status == "valid" else None,
+            "access_role": "owner" if m.owner_id == user.id else "member",
+            "owner_id": m.owner_id,
         })
     return {"items": items}
 
 
 @router.get("/{mid}")
 def get_meeting(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return meeting_out(_own_meeting(mid, user, db), db)
+    from .voice import _meeting
+    m, role = _meeting(mid, user, db)
+    out = meeting_out(m, db)
+    out["access_role"] = role
+    return out
 
 
 @router.post("/{mid}/start")
@@ -257,6 +270,8 @@ def start_meeting(mid: str, user: User = Depends(get_current_user), db: Session 
     if m.status == "preparing":
         m.status = "running"
         m.started_at = _now()
+        from .voice import freeze_voice_bindings
+        freeze_voice_bindings(db, m, user.id)
         m.ended_at = None
         _add_event(db, m, "system", "system", "会议开始，角色发言受冻结配置约束。", {"kind": "started"})
         host = db.query(Participant).filter(Participant.meeting_id == m.id, Participant.seat == "host").first()
@@ -644,6 +659,8 @@ def create_branch(mid: str, payload: BranchIn, user: User = Depends(get_current_
         db.add(nm)
         db.flush()
         _build_participants(db, nm, content, role_id)
+        from .voice import freeze_voice_bindings
+        freeze_voice_bindings(db, nm, user.id)
         db.commit()
         db.refresh(nm)
         return meeting_out(nm, db)
@@ -667,6 +684,13 @@ def create_branch(mid: str, payload: BranchIn, user: User = Depends(get_current_
     db.add(nm)
     db.flush()
     _build_participants(db, nm, nm.config_snapshot, nm.role_id)
+    from ..models import MeetingRoleVoice
+    from .voice import freeze_voice_bindings
+    for old in db.query(MeetingRoleVoice).filter(MeetingRoleVoice.meeting_id == m.id).all():
+        if not db.query(MeetingRoleVoice).filter(MeetingRoleVoice.meeting_id == nm.id, MeetingRoleVoice.role_id == old.role_id).first():
+            db.add(MeetingRoleVoice(meeting_id=nm.id, role_id=old.role_id, voice_profile_version_id=old.voice_profile_version_id,
+                                    provider=old.provider, model=old.model, voice_ref=old.voice_ref))
+    freeze_voice_bindings(db, nm, user.id)
     # Copy participants exactly as frozen, preserving player/AI seats even for alternative-role bases.
     old_parts = db.query(Participant).filter(Participant.meeting_id == m.id).all()
     for p in old_parts:

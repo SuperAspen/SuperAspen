@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,11 +15,14 @@ from ..config import settings
 from ..database import get_db
 from ..deps import get_current_user
 from ..models import (
-    Analysis, Consent, DeletionRecord, Event, ExerciseAttempt, GrowthEvidence, MediaAsset, Meeting, Participant,
-    PersonalCopy, CopyVersion, Question, SettingRule, Template, TemplateRevision, Turn, UsageRecord, User,
+    Analysis, Consent, DeletionRecord, Event, ExerciseAttempt, GrowthEvidence, MediaAsset, Meeting, MeetingMember,
+    MeetingRoleVoice, MicSegment, Participant, PersonalCopy, CopyVersion, Question, RoomFrame, RoomState, RoomTicket,
+    SettingRule, SpeechAsset, SpeechCapture, SpeechTtsCache, Template, TemplateRevision, Turn, UsageRecord, User,
+    VoiceBinding, VoiceCleanupJob, VoiceProfile, VoiceProfileVersion,
 )
 from ..schemas import ConsentIn, ExerciseIn, RulesIn
 from .meetings import CAPABILITIES, _now, _own_meeting, _turns_for_analysis
+from ..services import speech
 
 router = APIRouter(tags=["growth"])
 
@@ -389,6 +393,7 @@ def _export_payload(m: Meeting, db: Session, user: User) -> dict:
     events = db.query(Event).filter(Event.meeting_id == m.id).order_by(Event.seq.asc()).all()
     turns = db.query(Turn).filter(Turn.meeting_id == m.id).order_by(Turn.turn_no.asc()).all()
     analyses = db.query(Analysis).filter(Analysis.meeting_id == m.id, Analysis.owner_id == user.id, Analysis.status == "valid").order_by(Analysis.created_at.asc()).all()
+    assets = db.query(SpeechAsset).filter(SpeechAsset.meeting_id == m.id, SpeechAsset.owner_id == user.id).all()
     return {
         "exported_at": _now().isoformat(), "format": "superaspen.meeting.v1",
         "meeting": {"id": m.id, "title": m.title, "status": m.status, "stage": m.stage, "role_id": m.role_id,
@@ -399,6 +404,13 @@ def _export_payload(m: Meeting, db: Session, user: User) -> dict:
         "participants": [{"role_id": p.role_id, "name": p.name, "seat": p.seat, "title": p.title} for p in parts],
         "events": [{"seq": e.seq, "type": e.type, "actor": e.actor, "actor_name": e.actor_name, "content": e.content, "payload": e.payload, "created_at": e.created_at.isoformat()} for e in events],
         "analyses": [{"kind": a.kind, "version": a.version, "status": a.status, "report": a.report} for a in analyses],
+        "voice": {
+            "bindings": [{"role_id": b.role_id, "version_id": b.voice_profile_version_id, "provider": b.provider, "model": b.model, "voice_ref": b.voice_ref}
+                         for b in db.query(MeetingRoleVoice).filter(MeetingRoleVoice.meeting_id == m.id).all()],
+            "speech_assets": [{"id": a.id, "kind": a.kind, "turn_id": a.turn_id, "event_id": a.event_id, "status": a.status, "mime": a.mime, "size": a.size, "duration_ms": a.duration_ms, "provider": a.provider, "model": a.model, "deleted_at": a.deleted_at.isoformat() if a.deleted_at else None} for a in assets],
+            "mic_segments": [{"capture_id": s.capture_id, "segment_index": s.segment_index, "user_id": s.user_id, "turn_id": s.turn_id, "event_id": s.event_id, "text": s.text, "duration_ms": s.duration_ms, "provider": s.provider, "model": s.model} for s in db.query(MicSegment).filter(MicSegment.meeting_id == m.id).order_by(MicSegment.created_at.asc()).all()],
+            "usage": [{"kind": u.kind, "quantity": u.quantity, "unit": u.unit, "provider": u.provider, "model": u.model, "detail": u.detail, "created_at": u.created_at.isoformat()} for u in db.query(UsageRecord).filter(UsageRecord.meeting_id == m.id, UsageRecord.kind.in_(["tts", "tts_cache_hit", "asr_stream", "playback", "voice_playback"])).order_by(UsageRecord.created_at.asc()).all()],
+        },
     }
 
 
@@ -445,6 +457,20 @@ def export_meeting(mid: str, format: str = "json", user: User = Depends(get_curr
     return JSONResponse(d, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{safe}.json"})
 
 
+def _purge_voice_meetings(db: Session, ids: list[str]) -> None:
+    for a in db.query(SpeechAsset).filter(SpeechAsset.meeting_id.in_(ids)).all():
+        if a.storage_key:
+            try: (settings.tts_cache_dir / a.storage_key).unlink(missing_ok=True)
+            except OSError: pass
+    for c in db.query(SpeechTtsCache).filter(SpeechTtsCache.meeting_id.in_(ids)).all():
+        try: (settings.tts_cache_dir / c.storage_key).unlink(missing_ok=True)
+        except OSError: pass
+    for model in (SpeechTtsCache, SpeechAsset, SpeechCapture, MicSegment, MeetingRoleVoice,
+                  RoomTicket, RoomFrame, RoomState, MeetingMember):
+        db.query(model).filter(model.meeting_id.in_(ids)).delete(synchronize_session=False)
+    db.query(VoiceBinding).filter(VoiceBinding.scope == "meeting", VoiceBinding.target_id.in_(ids)).delete(synchronize_session=False)
+
+
 @router.delete("/meetings/{mid}")
 def delete_meeting(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     m = _own_meeting(mid, user, db)
@@ -461,6 +487,7 @@ def delete_meeting(mid: str, user: User = Depends(get_current_user), db: Session
     counts = {"meeting": len(all_ids), "branches": len(all_ids) - 1}
     analyses = db.query(Analysis).filter(Analysis.meeting_id.in_(all_ids)).all()
     ids = [a.id for a in analyses]
+    _purge_voice_meetings(db, all_ids)
     if ids:
         db.query(GrowthEvidence).filter(GrowthEvidence.source_type == "meeting_review", GrowthEvidence.source_id.in_(ids)).delete(synchronize_session=False)
     for model in (Event, Turn, Question, Analysis, Participant):
@@ -569,6 +596,23 @@ def cleanup_audio(user: User = Depends(get_current_user), db: Session = Depends(
         except OSError:
             pass
         removed += 1
+    # Voice artifacts follow the same retention setting as ordinary audio.
+    for a in db.query(SpeechAsset).filter(SpeechAsset.owner_id == user.id, SpeechAsset.deleted_at.is_(None)).all():
+        if a.created_at.replace(tzinfo=None) < cutoff.replace(tzinfo=None):
+            if a.storage_key:
+                try: (settings.tts_cache_dir / a.storage_key).unlink(missing_ok=True)
+                except OSError: pass
+            a.deleted_at = _now(); removed += 1
+    for c in db.query(SpeechTtsCache).filter(SpeechTtsCache.owner_id == user.id).all():
+        if c.last_used_at.replace(tzinfo=None) < cutoff.replace(tzinfo=None):
+            try: (settings.tts_cache_dir / c.storage_key).unlink(missing_ok=True)
+            except OSError: pass
+            db.delete(c)
+    sample_cutoff = _now() - timedelta(days=settings.voice_sample_ttl_days)
+    for v in db.query(VoiceProfileVersion).join(VoiceProfile, VoiceProfile.id == VoiceProfileVersion.profile_id).filter(VoiceProfile.owner_id == user.id).all():
+        if v.sample_key and v.created_at.replace(tzinfo=None) < sample_cutoff.replace(tzinfo=None):
+            try: (settings.voice_sample_dir / v.sample_key).unlink(missing_ok=True)
+            except OSError: pass
     if removed:
         db.add(DeletionRecord(owner_id=user.id, scope="audio", status="completed", detail={"removed": removed, "retention_days": days}))
     db.commit()
@@ -599,6 +643,7 @@ def delete_account(user: User = Depends(get_current_user), db: Session = Depends
     counts: dict[str, int] = {}
     meetings = db.query(Meeting).filter(Meeting.owner_id == uid).all()
     for m in meetings:
+        _purge_voice_meetings(db, [m.id])
         a_ids = [a.id for a in db.query(Analysis).filter(Analysis.meeting_id == m.id).all()]
         if a_ids:
             db.query(GrowthEvidence).filter(GrowthEvidence.source_type == "meeting_review", GrowthEvidence.source_id.in_(a_ids)).delete(synchronize_session=False)
@@ -629,6 +674,38 @@ def delete_account(user: User = Depends(get_current_user), db: Session = Depends
             pass
         db.delete(m)
     counts["media"] = len(media)
+    # Voice profiles, samples, TTS assets, caches, captures and bindings.
+    profiles = db.query(VoiceProfile).filter(VoiceProfile.owner_id == uid).all()
+    for prof in profiles:
+        for v in db.query(VoiceProfileVersion).filter(VoiceProfileVersion.profile_id == prof.id).all():
+            if v.provider_voice_id:
+                try:
+                    asyncio.run(speech.delete_provider_voice(v.provider, v.provider_voice_id))
+                except Exception:
+                    pass
+            for key in (v.sample_key, v.preview_key):
+                if key:
+                    try: (settings.voice_sample_dir / key).unlink(missing_ok=True)
+                    except OSError: pass
+            db.delete(v)
+        db.flush()
+    for a in db.query(SpeechAsset).filter(SpeechAsset.owner_id == uid).all():
+        if a.storage_key:
+            try: (settings.tts_cache_dir / a.storage_key).unlink(missing_ok=True)
+            except OSError: pass
+        db.delete(a)
+    for c in db.query(SpeechTtsCache).filter(SpeechTtsCache.owner_id == uid).all():
+        try: (settings.tts_cache_dir / c.storage_key).unlink(missing_ok=True)
+        except OSError: pass
+        db.delete(c)
+    db.query(SpeechCapture).filter(SpeechCapture.user_id == uid).delete(synchronize_session=False)
+    db.query(MicSegment).filter(MicSegment.user_id == uid).delete(synchronize_session=False)
+    db.query(VoiceBinding).filter(VoiceBinding.owner_id == uid).delete(synchronize_session=False)
+    db.query(VoiceCleanupJob).filter(VoiceCleanupJob.owner_id == uid).delete(synchronize_session=False)
+    for prof in profiles:
+        db.delete(prof)
+    db.query(MeetingMember).filter(MeetingMember.user_id == uid).delete(synchronize_session=False)
+    counts["voice_profiles"] = len(profiles)
     db.query(SettingRule).filter(SettingRule.key == f"rules:{uid}").delete(synchronize_session=False)
     db.query(Consent).filter(Consent.user_id == uid).delete(synchronize_session=False)
     counts["deletion_records"] = db.query(DeletionRecord).filter(DeletionRecord.owner_id == uid).delete(synchronize_session=False)

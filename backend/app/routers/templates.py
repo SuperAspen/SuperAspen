@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..deps import get_current_user
-from ..models import CopyVersion, PersonalCopy, Template, TemplateRevision, User
+from ..models import CopyVersion, PersonalCopy, Template, TemplateRevision, User, VoiceBinding, VoiceProfile, VoiceProfileVersion
 from ..schemas import CopyCreateIn, CopyUpdateIn, PublishIn, RevisionIn, TemplateIn
 from ..services.validation import merge_content, sanitize_public, validate_content
 
@@ -301,6 +301,12 @@ def create_copy(tid: str, payload: CopyCreateIn | None = None, user: User = Depe
     copy = PersonalCopy(owner_id=user.id, template_id=t.id, base_revision_id=rev.id, title=title, version=1, content=content)
     db.add(copy)
     db.flush()
+    # Personal copy gets its own binding rows; later unpublish/revoke/rebind on
+    # the source never reaches into another user's copy.
+    for b in db.query(VoiceBinding).filter(VoiceBinding.scope == "template", VoiceBinding.target_id == t.id).all():
+        prof = db.get(VoiceProfile, b.profile_id); ver = db.get(VoiceProfileVersion, b.version_id)
+        if prof and ver and prof.active_version_id == ver.id and ver.status == "ready" and not prof.revoked_at and not prof.deleted_at:
+            db.add(VoiceBinding(owner_id=user.id, scope="copy", target_id=copy.id, role_id=b.role_id, profile_id=prof.id, version_id=ver.id))
     db.add(CopyVersion(copy_id=copy.id, version=1, title=title, content=content))
     db.commit()
     db.refresh(copy)
@@ -360,6 +366,7 @@ def restore_copy(cid: str, version: int, user: User = Depends(get_current_user),
 @router.delete("/copies/{cid}")
 def delete_copy(cid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     copy = _own_copy(cid, user, db)
+    db.query(VoiceBinding).filter(VoiceBinding.owner_id == user.id, VoiceBinding.scope == "copy", VoiceBinding.target_id == cid).delete(synchronize_session=False)
     db.query(CopyVersion).filter(CopyVersion.copy_id == cid).delete()
     db.delete(copy)
     db.commit()

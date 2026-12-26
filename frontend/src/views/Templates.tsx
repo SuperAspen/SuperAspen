@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Search, SlidersHorizontal, ArrowLeft, ArrowRight, Clock, Users, Play, Plus, Pencil, Copy, Check, ShieldCheck, AlertTriangle, Trash2, Save, Eye, EyeOff, FileText, History, RotateCcw } from 'lucide-react';
 import { get, post, put, patch, del, errMsg, fmtTime } from '../api';
 import { go, toast, coverOf, STAGE_LABEL, Tag, Loading, ErrorBox, Modal } from '../ui';
+import { VoiceBindingPanel } from './VoicePanel';
 
 const revNo = (x: any) => typeof x?.revision === 'object' && x?.revision ? (x.revision.version ?? '—') : (x?.revision ?? x?.version ?? '—');
 const CATS = ['全部', '求职面试', '职场沟通', '商务谈判', '销售客户', '管理教练', '校园社团', '公共服务', '创新创业'];
@@ -129,7 +130,7 @@ export function TemplateEditor({ id, mode }: { id?: string; mode: 'new' | 'templ
     {vres && <div className={'alert ' + (vres.valid ? 'ok' : 'err')} style={{ marginBottom: 12 }}><div><strong>{vres.valid ? '校验通过' : `发现 ${vres.summary?.errors ?? vres.errors?.length ?? 0} 个问题`}</strong>{vres.summary?.warnings > 0 && <span> · {vres.summary.warnings} 个提示</span>}<ul style={{ margin: '6px 0 0 18px' }}>{(vres.errors || []).map((x: any, i: number) => <li key={i}>{x.field ? `${x.field}：` : ''}{x.message}</li>)}{(vres.warnings || []).map((x: any, i: number) => <li key={'w' + i} style={{ opacity: .8 }}>提示：{x.message || x}</li>)}</ul>{vres.valid && <div>可以放心开始训练或发布。</div>}</div></div>}
     <div className="editor-layout">
       <div>
-        <div className="pill-tabs" style={{ flexWrap: 'wrap' }}>{[['basics', '基本信息'], ['content', '情境与人设'], ['agenda', '议程与信息'], ['variants', '变体'], ['rules', '规则与考察'], ['history', mode === 'copy' ? '版本历史' : '修订记录']].map(([k, l]) => <button key={k} className={'pill' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>{l}</button>)}</div>
+        <div className="pill-tabs" style={{ flexWrap: 'wrap' }}>{[['basics', '基本信息'], ['content', '情境与人设'], ['agenda', '议程与信息'], ['variants', '变体'], ['rules', '规则与考察'], ...(mode !== 'new' && id ? [['voice', '角色声纹']] : []), ['history', mode === 'copy' ? '版本历史' : '修订记录']].map(([k, l]) => <button key={k} className={'pill' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>{l}</button>)}</div>
         {tab === 'basics' && <div className="card pad"><h3 className="card-title serif">场景名片</h3>
           <Field label="场景标题"><input className="input" value={title} onChange={e => setTitle(e.target.value)} placeholder="例如：试用期结束前的绩效沟通" /></Field>
           <div className="grid g2"><Field label="分类"><select className="input" value={category} onChange={e => { setCategory(e.target.value); up('category', e.target.value); }}>{CATS.filter(c => c !== '全部').map(c => <option key={c}>{c}</option>)}</select></Field><Field label="封面"><div className="row wrap" style={{ gap: 6 }}>{Object.keys({ forest: 1, amber: 1, ink: 1, sage: 1, rust: 1, paper: 1 }).map(k => { const cc = coverOf(k); return <button key={k} title={k} onClick={() => setCover(k)} style={{ width: 34, height: 34, borderRadius: 9, background: cc.bg, color: cc.ink, border: cover === k ? '2px solid #dd8b2e' : '1px solid transparent', display: 'grid', placeItems: 'center', fontWeight: 700 }}>{cc.glyph}</button>; })}</div></Field></div>
@@ -169,6 +170,10 @@ export function TemplateEditor({ id, mode }: { id?: string; mode: 'new' | 'templ
         </div>}
         {tab === 'rules' && <div className="card pad"><div className="card-h"><h3 className="card-title serif">会场规则</h3><button className="btn sm accent" onClick={() => addItem('rules', { id: 'r' + Date.now().toString(36), name: '规则', value: '' })}><Plus size={13} /> 添加规则</button></div>{content.rules?.map((r: any, i: number) => <div key={i} className="row mt" style={{ gap: 8 }}><input className="input" style={{ maxWidth: 170 }} value={r.name || ''} onChange={e => upItem('rules', i, 'name', e.target.value)} placeholder="规则名" /><input className="input" value={r.value || ''} onChange={e => upItem('rules', i, 'value', e.target.value)} placeholder="规则说明" /><button className="btn sm ghost" onClick={() => rmItem('rules', i)}><Trash2 size={13} /></button></div>)}
           <Field label="复盘考察项（每行一条）" hint="复盘时据此核对你是否提供了具体证据。"><textarea className="input mt" rows={5} value={(content.evaluation?.summary_checklist || content.summary_checklist || []).join('\n')} onChange={e => up('evaluation', { ...(content.evaluation || {}), summary_checklist: e.target.value.split('\n').map(s => s.trim()).filter(Boolean) })} placeholder="是否明确了沟通目标&#10;是否给出了可执行的时间与责任人" /></Field>
+        </div>}
+        {tab === 'voice' && mode !== 'new' && <div>
+          <VoiceBindingPanel scope={mode === 'copy' ? 'copy' : 'template'} targetId={id} roles={roles} />
+          <div className="small muted" style={{ margin: '8px 4px' }}>提示：新增或修改角色 ID 后，请先点击右上角「{mode === 'copy' ? '保存副本' : '保存新修订'}」再绑定，绑定以已保存的角色为准；个人副本绑定只对你自己的副本生效。</div>
         </div>}
         {tab === 'history' && <div className="card pad"><h3 className="card-title serif"><History size={16} /> {mode === 'copy' ? '个人副本版本历史' : '模板修订记录'}</h3>
           {copiesList.length === 0 && <div className="small muted mt">还没有历史版本。保存后会自动留下记录。</div>}

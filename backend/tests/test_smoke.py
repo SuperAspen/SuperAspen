@@ -10,6 +10,10 @@ import pytest
 TMP = tempfile.mkdtemp(prefix="superaspen-test-")
 os.environ["SUPERASPEN_DATA_DIR"] = TMP
 os.environ["DATABASE_URL"] = "sqlite:///" + (Path(TMP) / "test.db").as_posix()
+os.environ["SUPERASPEN_TESTING"] = "1"
+os.environ["ASR_PROVIDER"] = "fake"
+os.environ["TTS_PROVIDER"] = "fake"
+os.environ["VOICE_CLONE_PROVIDER"] = "fake"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient  # noqa: E402
